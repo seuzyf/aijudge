@@ -4,6 +4,7 @@ DEVICE_MODULE_MAP = {
     "神州": "shenzhou",
     "神州SMT": "shenzhouSMT",
     "奔创SMT": "benchuangSMT",
+    "奔创SMTv2": "benchuangv2",
     "奔创": "benchuang",
     "Saki": "saki",
     "KY": "ky",

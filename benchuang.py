@@ -17,10 +17,18 @@ from torchvision import transforms
 import torch.nn as nn
 from torchvision import models
 
-logging.basicConfig(filename='check.log', level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logging.basicConfig(
+    filename='check.log',
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+
 name2label = {'NG': 0, 'OK': 1}
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-resize = 224
+
+# 【修复1】将分辨率从 224 改为与训练代码一致的 32
+resize = 32
+
 DISPLAY_FOLDER = "display"
 os.makedirs(DISPLAY_FOLDER, exist_ok=True)
 disp = 1
@@ -30,7 +38,6 @@ def set_parameter_requires_grad(model, feature_extracting):
     if feature_extracting:
         for param in model.parameters():
             param.requires_grad = False 
-
 
 # 定义 CBAM 注意力模块
 class CBAM(nn.Module):
@@ -47,6 +54,7 @@ class CBAM(nn.Module):
             nn.Conv2d(channels, 1, 7, padding=3),
             nn.Sigmoid()
         )
+
     def forward(self, x):
         x = x * self.channel_att(x)
         x = x * self.spatial_att(x)
@@ -55,15 +63,10 @@ class CBAM(nn.Module):
 # VGG 网络结构定义
 class VGG16net(nn.Module):
     def __init__(self, feature_extract=True, num_class=2):
-        checkpoint_path = "./model/vgg16-397923af.pth"
         super(VGG16net, self).__init__()
-        model = models.vgg16()
-        model.load_state_dict(torch.load(checkpoint_path))
+        # 推理阶段无需先加载 vgg16 预训练权重，直接初始化网络骨架，由后续 state_dict 覆盖
+        model = models.vgg16(weights=None)
         self.features = model.features
-        set_parameter_requires_grad(self.features, feature_extract)
-        # 解冻最后几层卷积层
-        for param in self.features[-3:].parameters():
-            param.requires_grad = True
         self.cbam = CBAM(512)  # 添加 CBAM 注意力模块
         self.avgpool = model.avgpool
         # 更深的分类器
@@ -78,6 +81,7 @@ class VGG16net(nn.Module):
             nn.Dropout(0.5),
             nn.Linear(512, num_class)
         )
+
     def forward(self, x):
         x = self.features(x)
         x = self.cbam(x)  # 应用注意力模块
@@ -86,17 +90,18 @@ class VGG16net(nn.Module):
         out = self.classifier(x)
         return out
 
+# 【修复2】移除推理阶段的 RandomRotation(15)，严格对齐测试集的预处理逻辑
 tf = transforms.Compose([
     lambda x: Image.open(x).convert('RGB'),  # string path => image data
-    transforms.Resize((int(resize * 1.25), int(resize * 1.25))),  # 数据预处理部分
-    transforms.RandomRotation(15),
-    transforms.CenterCrop(resize),  # 防止旋转后边界出现黑框部分
+    transforms.Resize((int(resize * 1.25), int(resize * 1.25))),
+    transforms.CenterCrop(resize),
     transforms.ToTensor(),
     transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
 ])
 
 model = VGG16net().to(device)
-model.load_state_dict(torch.load('./model/benchuang.pth'))
+# 【提示】请确认 benchuang.pth 与你测试时用的 best_model.pth 是同一个权重文件
+model.load_state_dict(torch.load('./model/benchuang.pth', map_location=device))
 model.eval()
 
 def copy_to_display_folder(image_path, result):
@@ -249,7 +254,7 @@ def process_all_files(check, directory, xmlPath):
 
         # 获取当前处理的文件夹名
         current_folder_name = folders[0]
-        checkPath = os.path.join(directory, current_folder_name) # 使用 current_folder_name
+        checkPath = os.path.join(directory, current_folder_name)  # 使用 current_folder_name
         
         # --- 新增的延时逻辑 ---
         logging.info(f"扫描到复判文件夹: {current_folder_name}，等待 {lag} 秒以确保 CSV 文件输出完全...")
@@ -285,14 +290,14 @@ def process_all_files(check, directory, xmlPath):
 
             except Exception as e:
                 logging.error(f"读取CSV文件 {csvPath} 的所有方法均失败: {e}", exc_info=True)
-                continue # 跳过这个有严重问题的文件，继续循环
+                continue  # 跳过这个有严重问题的文件，继续循环
             logging.info("CSV读取成功。")
 
             for index, row in df.iterrows():
                 # 从CSV中提取必要信息
                 program_name = row.get('JOBNAME', '')   # 程序名
                 board_code = row.get('ARRAY_BARCODE', '')  # 单板条码
-                ngtype = row.get('NG_NAME', '').lower()        # 缺陷类型
+                ngtype = str(row.get('NG_NAME', '')).lower()        # 缺陷类型
                 file_name_part = f"{row.iloc[4]}@{row.iloc[7]}"  # 使用iloc避免FutureWarning
                 # 定义可能的后缀列表（按优先级排序）
                 suffix_list = [
@@ -321,7 +326,7 @@ def process_all_files(check, directory, xmlPath):
                 
                 imgname = os.path.splitext(os.path.basename(image_path))[0]
 
-                logging.info(f"图片 {imgname},ngtype{ngtype}")
+                logging.info(f"图片 {imgname},ngtype {ngtype}")
                 if ngtype in ('s_no_solder', 'l_lift'):
                     checkresult = "AIOK"
                     res = "OK"
@@ -333,16 +338,16 @@ def process_all_files(check, directory, xmlPath):
                         # 获取OK和NG的概率
                         ng_probability = probabilities[:, 0].item()
                         ok_probability = probabilities[:, 1].item()
-                        prob = 0
+                        
                         # 根据阈值判断结果
                         if ok_probability >= okrange:
                             checkresult = "AIOK"
                             res = "OK"
-                            logging.info(f"图片 {imgname},ok概率为 {ok_probability}，复判结果: OK")
+                            logging.info(f"图片 {imgname},ok概率为 {ok_probability:.4f}，复判结果: OK")
                         else:
                             checkresult = "AING"
                             res = "NG"
-                            logging.info(f"图片 {imgname},ok概率为 {ok_probability}，复判结果: NG")
+                            logging.info(f"图片 {imgname},ok概率为 {ok_probability:.4f}，复判结果: NG")
 
                     # 写入历史记录 (非 'fly' 类型)
                     write_to_history(
@@ -362,7 +367,7 @@ def process_all_files(check, directory, xmlPath):
                         else:
                             dest_folder = okPath
                         # 传入ngtype和refid两个参数
-                        refid = row.get('REFID', '')        # 缺陷类型
+                        refid = str(row.get('REFID', ''))
                         copy_image_with_suffix(image_path, dest_folder, ngtype, refid)
                     df.at[index, 'FLAG'] = checkresult
 

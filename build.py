@@ -1,20 +1,52 @@
 import subprocess
 import os
 import shutil
+import datetime
+import re
 
+# ================= 获取动态日期作为版本号 =================
+today = datetime.datetime.now()
+# 拼接格式：2.月份.日期
+version_str = f"2.{today.month}.{today.day}"
 
-#set PYTHONPATH=C:\Users\z00588771\Anaconda3\envs\ocr;C:\Users\z00588771\Anaconda3\envs\ocr\Lib\site-packages;D:\AIjudege\new
-# 配置信息
-APP_NAME = "AOI智能复判系统2.0"
+# ================= 动态更新 mainForm.py 界面版本号 =================
+main_form_path = "mainForm.py"
+if os.path.exists(main_form_path):
+    try:
+        with open(main_form_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        
+        # 使用正则表达式匹配并替换标题中的版本号
+        # 匹配目标: mainWindow.setWindowTitle(_translate("mainWindow", "AOI智能复判系统V2.0")) 或其他旧版本号
+        pattern = r'(mainWindow\.setWindowTitle\(_translate\("mainWindow",\s*"AOI智能复判系统)V?[\d\.]*("\)\))'
+        
+        # 替换为当前动态版本号，例如: AOI智能复判系统V2.7.3
+        new_content = re.sub(pattern, rf'\g<1>V{version_str}\g<2>', content)
+        
+        with open(main_form_path, "w", encoding="utf-8") as f:
+            f.write(new_content)
+            
+        print(f"✅ 已同步更新 {main_form_path} 界面标题版本号为: V{version_str}")
+    except Exception as e:
+        print(f"❌ 更新 {main_form_path} 版本号时发生错误: {e}")
+else:
+    print(f"⚠️ 警告：未在同级目录下找到 {main_form_path}，界面版本号更新跳过！")
+
+# ================= 配置信息 =================
+APP_NAME = f"AOI智能复判系统V{version_str}"
 MAIN_SCRIPT = "main.py"
 ICON_FILE = os.path.join("img", "icon.ico")  
+
+# 动态加载的模块必须写入隐藏导入列表，否则打包后运行时会报错找不到模块
 MODULES_TO_HIDE_IMPORT = [
     "shenzhou",
-    "benchuangSMT",
-    "benchuang",
-    "saki",
     "shenzhouSMT",
+    "benchuang",
+    "benchuangSMT",
+    "benchuangv2",
+    "saki",
     "ky",
+    "yw",
     "matplotlib.backends.backend_tkagg",
 ]
 
@@ -28,14 +60,15 @@ cmd = [
     'pyinstaller',
     '--clean',
     '--noconfirm',
-    "--noconsole",
-    '--name=AOI智能复判系统2.0',
-    '--icon=img\\icon.ico',
-    '--collect-all', 'paddleocr',
-    '--collect-all', 'pypdfium2',
-    '--collect-all', 'paddlex',
+    "--noconsole",  # 调试期间建议保持注释，方便看报错；正式交付时可以取消注释隐藏黑框
+    f'--name={APP_NAME}',
+    f'--icon={ICON_FILE}',
+    
+    '--collect-all', 'onnxruntime',
     '--collect-all', 'cv2',
-    '--collect-all', 'paddle',
+    
+    '--collect-all', 'pypdfium2',
+    # ==================================================
 ]
 
 # 添加 hidden-import
@@ -46,7 +79,7 @@ for module in MODULES_TO_HIDE_IMPORT:
 cmd.append(MAIN_SCRIPT)
 
 # 执行打包命令
-print("🚀 正在执行打包命令：")
+print(f"🚀 正在执行轻量化 ONNX 版本打包命令，目标程序名: {APP_NAME}")
 print(" ".join(cmd))
 
 try:
@@ -71,6 +104,6 @@ try:
         else:
             print(f"⚠️ 未找到源文件夹: {src_path}，跳过复制")
 
-    print("\n✅ 打包并资源复制已完成！位于 dist/ 目录下")
+    print(f"\n✅ ONNX 轻量版打包并资源复制已完成！位于 dist/{APP_NAME} 目录下")
 except subprocess.CalledProcessError as e:
     print(f"\n❌ 打包失败: {e}")

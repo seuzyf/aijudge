@@ -1,4 +1,10 @@
 import cv2
+import torch
+from PIL import Image
+from torchvision import transforms
+import torch.nn as nn
+import torch.nn.functional as F
+from torchvision import models
 import math
 import os
 import xml.etree.ElementTree as ET
@@ -11,13 +17,7 @@ import numpy as np
 from datetime import datetime
 import csv
 import io
-import torch
-from PIL import Image
-from torchvision import transforms
-import torch.nn as nn
-from torchvision import models
 import pickle
-from sklearn.neighbors import NearestNeighbors
 
 logging.basicConfig(filename='check.log', level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 name2label = {'NG': 0, 'OK': 1}
@@ -32,7 +32,7 @@ optimal_threads = max(1, os.cpu_count() // 2)
 torch.set_num_threads(optimal_threads)
 logging.info(f"PyTorch CPU 计算线程数已优化为: {optimal_threads}")
 
-# ================= 核心模型替换：PatchCore 极速特征提取器 =================
+# ================= 中高频语义特征提取器 (严格对齐训练端 f1+f2) =================
 class FeatureExtractor(nn.Module):
     def __init__(self, weight_path):
         super(FeatureExtractor, self).__init__()
@@ -59,16 +59,13 @@ class FeatureExtractor(nn.Module):
             f1 = self.stage1(x)    
             f2 = self.stage2(f1) 
             
-            f2 = nn.functional.interpolate(f2, size=f1.shape[2:], mode='bilinear', align_corners=False)
-            feat = torch.cat([f1, f2], dim=1) 
+            # 【对齐训练端】使用 f1 + f2 特征组合
+            f2_up = F.interpolate(f2, size=f1.shape[2:], mode='bilinear', align_corners=False)
+            feat = torch.cat([f1, f2_up], dim=1) 
             
-            # 【实战调优 1：3x3 物理防抖池化】抹平流水线机械位移误差，断绝良品分数倒挂
-            feat = nn.functional.avg_pool2d(feat, kernel_size=3, stride=1, padding=1)
-            
-            # 【实战调优 2：通道无损切片】768 维等距抽帧压缩至 384 维，推演算力飙升一倍
-            feat = feat[:, ::2, :, :]
-            
-            feat = nn.functional.normalize(feat, p=2, dim=1)
+            # 1x1 步长高频池化
+            feat = F.avg_pool2d(feat, kernel_size=3, stride=1, padding=1)
+            feat = F.normalize(feat, p=2, dim=1)
         return feat
 
 # ================= 预处理修改 =================
@@ -87,10 +84,7 @@ model = FeatureExtractor(MODEL_WEIGHT_PATH).to(device)
 model = model.to(memory_format=torch.channels_last)
 model.eval()
 
-knn = None
 gallery_tensor = None
-n_neighbors = 5 
-
 try:
     with open(MEMORY_BANK_PATH, 'rb') as f:
         knn = pickle.load(f)
@@ -99,11 +93,46 @@ try:
     # 强制将内存转换为连续格式，避免矩阵乘法跨内存页导致 CPU 变慢
     if hasattr(knn, '_fit_X'):
         gallery_tensor = torch.from_numpy(knn._fit_X).float().to(device).T.contiguous()
-        n_neighbors = knn.n_neighbors
         logging.info(f"已构建高速矩阵检索域，特征维度: {gallery_tensor.shape}")
         
 except Exception as e:
     logging.error(f"加载记忆词典失败，系统无法进行推演: {e}")
+
+# ================= 【核心优化】连片滤波与熔断推演 =================
+def fast_inference_with_early_stop(image_tensor, model, gallery_tensor, threshold):
+    """
+    单图流式推演：借助 PyTorch 的全矩阵并行运算，直接免去低效的 Python 切片循环。
+    返回: (判定结果: "OK"/"NG", 最终得分, 耗时秒数)
+    """
+    t0 = time.perf_counter()
+    with torch.inference_mode():
+        # 1. 提取特征图并转为张量
+        feats = model(image_tensor)
+        _, C, H, W = feats.shape
+        feats_flat = feats.contiguous().view(1, C, -1).permute(0, 2, 1).squeeze(0) 
+        
+        # 2. 一次性矩阵乘法 (摒弃 for 循环扫描，提速百倍)
+        sim = torch.matmul(feats_flat, gallery_tensor) 
+        
+        # 取 Top-3 近邻平滑噪点
+        topk_sim, _ = sim.topk(3, dim=1, largest=True)
+        mean_sim = topk_sim.mean(dim=1)
+        
+        # 换算回异常距离
+        patch_scores = torch.sqrt(torch.clamp(2.0 - 2.0 * mean_sim, min=0.0))
+        dist_map = patch_scores.view(1, 1, H, W)
+        
+        # 3. 5x5 连片异物过滤 (杜绝单像素反光误杀)
+        smoothed = F.avg_pool2d(dist_map, kernel_size=5, stride=1, padding=2)
+        
+        # 4. 判断熔断
+        score = smoothed.max().item()
+        if score >= threshold:
+            t1 = time.perf_counter()
+            return "NG", score, (t1 - t0)
+                    
+    t1 = time.perf_counter()
+    return "OK", score, (t1 - t0)
 
 # ================= 原有的辅助函数 =================
 def copy_to_display_folder(image_path, result):
@@ -251,9 +280,9 @@ def process_all_files(check, directory, xmlPath):
         current_folder_name = pending_folders[0]
         okrange_strictness, collect, lag = read_threshold_from_config()
         
-        # 【判断阈值】
-        base_threshold = 0.4410 
-        threshold_margin = 0.4
+        # 【判定基准线更新】匹配 f1+f2 训练空间指定的绝对得分基准
+        base_threshold = 0.4351
+        threshold_margin = 0.2
         patchcore_threshold = base_threshold + (0.5 - okrange_strictness) * threshold_margin
         
         logging.info(f"扫描到复判文件夹: {current_folder_name}，等待 {lag} 秒输出...")
@@ -318,43 +347,24 @@ def process_all_files(check, directory, xmlPath):
                     ngtype = col_g_val  
                     logging.info(f"开始推断图片 {imgname}, 类别:{ngtype}")
                     
-                    if knn is None:
-                        logging.error("严重错误：未加载特征词典，默认输出 AING")
+                    if gallery_tensor is None:
+                        logging.error("严重错误：未加载特征词典矩阵，默认输出 AING")
                         checkresult, res = "AING", "NG"
                     else:
-                        with torch.inference_mode(): 
-                            img = tf(image_path).unsqueeze(0).to(device).to(memory_format=torch.channels_last)
-                            feats = model(img)
-                            
-                            B, C, H, W = feats.shape
-                            feats = feats.contiguous().view(B, C, -1).permute(0, 2, 1).reshape(-1, C)
-                            
-                            if gallery_tensor is not None:
-                                batch_size = 1024
-                                max_distances = []
-                                
-                                for i in range(0, feats.shape[0], batch_size):
-                                    chunk = feats[i:i+batch_size]
-                                    sim = torch.matmul(chunk, gallery_tensor)
-                                    dist_sq = 2.0 - 2.0 * sim
-                                    dist_sq = torch.clamp(dist_sq, min=0.0)
-                                    dist = torch.sqrt(dist_sq)
-                                    
-                                    topk_dist, _ = torch.topk(dist, n_neighbors, dim=1, largest=False)
-                                    mean_dist = topk_dist.mean(dim=1)
-                                    max_distances.append(mean_dist.max().item())
-                                    
-                                anomaly_score = float(max(max_distances))
-                            else:
-                                distances, _ = knn.kneighbors(feats.cpu().numpy())
-                                anomaly_score = float(distances.mean(axis=1).max())
-                            
-                            if anomaly_score < patchcore_threshold:
-                                checkresult, res = "AIOK", "OK"
-                                logging.info(f"【判定 OK】 异常分: {anomaly_score:.4f} < 阈值: {patchcore_threshold:.4f} (严格度:{okrange_strictness})")
-                            else:
-                                checkresult, res = "AING", "NG"
-                                logging.info(f"【判定 NG】 异常分: {anomaly_score:.4f} >= 阈值: {patchcore_threshold:.4f} (严格度:{okrange_strictness})")
+                        img = tf(image_path).unsqueeze(0).to(device).to(memory_format=torch.channels_last)
+                        
+                        # 调用优化后的全局矩阵部署推演
+                        result_label, anomaly_score, time_cost = fast_inference_with_early_stop(
+                            img, model, gallery_tensor, patchcore_threshold
+                        )
+                        
+                        time_ms = time_cost * 1000
+                        if result_label == "OK":
+                            checkresult, res = "AIOK", "OK"
+                            logging.info(f"【判定 OK】 耗时: {time_ms:.1f}ms | 异常分: {anomaly_score:.4f} < 阈值: {patchcore_threshold:.4f} (严格度:{okrange_strictness})")
+                        else:
+                            checkresult, res = "AING", "NG"
+                            logging.info(f"【判定 NG】 耗时: {time_ms:.1f}ms | 异常分: {anomaly_score:.4f} >= 阈值: {patchcore_threshold:.4f} (严格度:{okrange_strictness})")
 
                     write_to_history('Unknown', program_name, board_code, imgname, ngtype, res)
                     copy_to_display_folder(image_path, checkresult)

@@ -340,4 +340,4 @@ class Ui_mainWindow(object):
 
     def retranslateUi(self, mainWindow):
         _translate = QtCore.QCoreApplication.translate
-        mainWindow.setWindowTitle(_translate("mainWindow", "AOI智能复判系统V2.0"))
+        mainWindow.setWindowTitle(_translate("mainWindow", "AOI智能复判系统V2.12.4"))
