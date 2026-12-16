@@ -17,7 +17,11 @@ FORMAT = '%(asctime)s - %(levelname)s - %(message)s'
 
 class _GBKFormatter(logging.Formatter):
     def format(self, record):
-        return super().format(record).encode('gbk', 'replace').decode('gbk')
+        # RotatingFileHandler 每次写入前会先格式化一次用于判断是否轮转。
+        if not hasattr(record, '_review_disk'):
+            record._review_text = super().format(record)
+            record._review_disk = record._review_text.encode('gbk', 'replace').decode('gbk')
+        return record._review_disk
 
 
 class ScreenLog(logging.Handler):
@@ -28,7 +32,7 @@ class ScreenLog(logging.Handler):
         self.error = None
 
     def emit(self, record):
-        text = self.format(record)
+        text = getattr(record, '_review_text', None) or self.format(record)
         if record.levelno >= logging.ERROR:
             self.error = text
         self.lines.append(text)
@@ -40,8 +44,11 @@ class ScreenLog(logging.Handler):
 
     def drain(self):
         with self.lock:
+            if not self.lines and not self.error:
+                return (), None
             lines, self.lines = self.lines, deque(maxlen=VISIBLE_LINES)
-        return lines, self.pop_error()
+            error, self.error = self.error, None
+        return lines, error
 
 
 def configure(path='check.log'):

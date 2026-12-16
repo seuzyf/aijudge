@@ -3,6 +3,8 @@ import multiprocessing
 import os
 import re
 import sys
+import threading
+import tempfile
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -20,7 +22,9 @@ from history_stats import History
 from history_view import DataQueryDialog, Load
 from mainForm import Ui_mainWindow, STYLE, button, label, panel, DropDown
 from review_log import BACKUPS, ReviewProcess, configure
-from utils import DEVICE_MODULE_MAP
+from review_preview import PREVIEW_PERIOD_MS
+from station_graphics import symbol
+from utils import DEVICE_MODULE_MAP, read_config_text
 
 
 # 用于 Windows 开机自启
@@ -104,14 +108,6 @@ def is_auto_start_enabled():
 
 
 
-def read_config_text(path):
-    raw = Path(path).read_bytes()
-    try:
-        return raw.decode('utf-8-sig'), 'utf-8-sig' if raw.startswith(b'\xef\xbb\xbf') else 'utf-8'
-    except UnicodeDecodeError:
-        return raw.decode('gbk'), 'gbk'
-
-
 class SettingsDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
@@ -124,7 +120,10 @@ class SettingsDialog(QDialog):
         heading = QHBoxLayout()
         heading.addWidget(label('系统参数设置', 'title'))
         heading.addStretch()
-        heading.addWidget(label('CONFIGURATION    /    01', 'tag'))
+        self.motion_toggle = QtWidgets.QCheckBox('界面动效')
+        self.motion_toggle.setChecked(parent.imageView.motion_enabled)
+        self.motion_toggle.setToolTip('控制状态波形、等待扫描、判定边框和统计环动画')
+        heading.addWidget(self.motion_toggle)
         layout.addLayout(heading)
         card, body = panel()
         layout.addWidget(card)
@@ -210,6 +209,8 @@ class SettingsDialog(QDialog):
 
 
 class PyQtMainEntry(QMainWindow, Ui_mainWindow):
+    paths_checked = QtCore.pyqtSignal(int, bool)
+
     def __init__(self):
         super().__init__()
         self.setupUi(self)
@@ -228,6 +229,10 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
         self.openLog.clicked.connect(self.open_log)
         self.follow = True
         self.worker = None
+        self.path_ticket = 0
+        self.checking_start = False
+        self.pending_paths = None
+        self.paths_checked.connect(self._paths_ready, Qt.QueuedConnection)
         self.history = History()
         self.stats_busy = False
         self.last_signature = object()
@@ -244,22 +249,30 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
         self.actionSettings = QAction("系统参数设置", self)
         self.actionSettings.triggered.connect(self.open_settings_dialog)
         self.menuSystem.addAction(self.actionSettings)
+        self.actionMotion = QAction('界面动效', self)
+        self.actionMotion.setCheckable(True)
+        self.motion_settings = QtCore.QSettings(str(Path('interface.ini').resolve()), QtCore.QSettings.IniFormat)
+        self.actionMotion.setChecked(self.motion_settings.value('motion', True, type=bool))
+        self.actionMotion.toggled.connect(self._motion_changed)
+        self.menuSystem.addAction(self.actionMotion)
+        self.set_motion(self.actionMotion.isChecked())
         self.actionDataQuery = QAction("复判记录查询", self)
         self.actionDataQuery.triggered.connect(self.open_data_query_dialog)
         self.queryShortcut.clicked.connect(self.actionDataQuery.trigger)
         self.actionClearLogs = QAction("清理系统日志", self)
         self.actionClearLogs.triggered.connect(self.clear_log_files)
         self.menuSystem.addAction(self.actionClearLogs)
+        self.menuSystem.addSeparator()
+        self.menuSystem.addAction('退出程序', self.quit_app)
         self.btnStartCheck.clicked.connect(self.btnStartCheckClk)
         self.btnStopCheck.clicked.connect(self.btnStopCheckClk)
         self.imageTimer = QTimer(self)
         self.imageTimer.timeout.connect(self.update_display_image)
-        self.imageTimer.setInterval(120)
+        self.imageTimer.setInterval(PREVIEW_PERIOD_MS)
         self.set_running(False)
         self.dataTimer = QTimer(self)
         self.dataTimer.timeout.connect(self.ShowResult)
         self.show_default_image()
-        self.ShowResult()
         logging.info("软件启动")
         # ---------- 自动重启定时器 ----------
         self.restart_timer = QTimer(self)
@@ -287,24 +300,77 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
         # 同步托盘菜单勾选状态
         self.update_tray_auto_start_action()
 
-        # 如果配置已设置好且路径存在，启动自动倒计时
-        if self.imagePath and self.resPath and os.path.exists(self.imagePath) and os.path.exists(self.resPath):
-            self.state.setText(f"系统将在 {self.auto_start_seconds} 秒后自动启动复判")
+        self._check_paths(start=False)
+        # 在 1366×768 等维修站分辨率上为任务栏和系统标题栏留出空间。
+        screen = QApplication.primaryScreen()
+        if screen:
+            area = screen.availableGeometry()
+            self.resize(min(self.width(), area.width()-24), min(self.height(), area.height()-48))
+
+    def _motion_changed(self, enabled):
+        self.motion_settings.setValue('motion', enabled)
+        self.set_motion(enabled)
+
+    def _check_paths(self, start):
+        # 不在 Qt 主线程访问网络盘。相同路径正在检查时手动启动可复用该次检查。
+        paths = self.imagePath, self.resPath
+        self.checking_start = start
+        if start:
+            self.btnStartCheck.setEnabled(False)
+            self.tray_start.setEnabled(False)
+            self.btnStopCheck.setEnabled(True)
+            self.tray_stop.setEnabled(True)
+        self.runLabel.show_state('checking')
+        self.state.setText('正在检查图片和结果路径…')
+        if paths == self.pending_paths:
+            return
+        self.path_ticket += 1
+        ticket = self.path_ticket
+        self.pending_paths = paths
+        if not all(paths):
+            self._paths_ready(ticket, False)
+            return
+
+        def check():
+            try:
+                valid = all(os.path.isdir(path) for path in paths)
+            except (ValueError, OSError):
+                valid = False
+            try:
+                self.paths_checked.emit(ticket, valid)
+            except RuntimeError:
+                pass  # 应用已退出，网络盘调用才返回
+
+        threading.Thread(target=check, name='check-paths', daemon=True).start()
+
+    @QtCore.pyqtSlot(int, bool)
+    def _paths_ready(self, ticket, valid):
+        if ticket != self.path_ticket or self.worker:
+            return
+        start, self.checking_start = self.checking_start, False
+        self.pending_paths = None
+        self.set_running(False)
+        if not valid:
+            if start:
+                self.runLabel.show_state('error')
+                self.state.setText('路径不可用，请检查设置和共享连接')
+                logging.error('路径不可用，图片路径=%s，结果路径=%s', self.imagePath, self.resPath)
+            else:
+                self.state.setText('请先配置可用的图片路径和结果路径')
+            return
+        if start:
+            self._start_worker()
+        elif not self.user_interacted:
+            self.auto_start_seconds = 60
+            self.state.setText('系统将在 60 秒后自动启动复判')
             self.auto_start_countdown_timer.start(1000)
             self.auto_start_timer.start(60000)
-            logging.info("配置已就绪，启动1分钟自动启动倒计时")
-        else:
-            self.state.setText("请先配置系统参数（图片路径、结果路径）")
-            logging.info("配置未就绪或路径无效，不启动自动启动倒计时")
+            logging.info('配置已就绪，启动1分钟自动启动倒计时')
 
     def auto_start_check(self):
         """1分钟后自动启动复判"""
         if self.user_interacted:
             logging.info("用户已手动操作，跳过自动启动")
-            return
-        if not (self.imagePath and self.resPath and os.path.exists(self.imagePath) and os.path.exists(self.resPath)):
-            logging.info("配置未设置或路径无效，跳过自动启动")
-            self.state.setText("配置未设置或路径无效，请设置系统参数")
             return
         logging.info("1分钟自动启动复判")
         self.btnStartCheckClk()
@@ -326,7 +392,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
         """每秒更新倒计时显示"""
         self.countdown_seconds -= 1
         if self.countdown_seconds > 0:
-            self.state.setText(f"已停止复判，将在 {self.countdown_seconds} 秒后自动重启")
+            self.state.setText(f"{self.countdown_seconds} 秒后自动重启复判")
         else:
             self.countdown_timer.stop()
             self.state.setText("正在自动重启...")
@@ -336,7 +402,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
         self.tray_icon.setIcon(QIcon("img/icon.png"))
         tray_menu = QMenu(self)
         show_action = QAction("显示主界面", self)
-        show_action.triggered.connect(self.showNormal)
+        show_action.triggered.connect(self.restore_from_tray)
         start_action = QAction(self.btnStartCheck.icon(), '启动复判', self)
         start_action.triggered.connect(self.btnStartCheckClk)
         stop_action = QAction(self.btnStopCheck.icon(), '停止复判', self)
@@ -389,26 +455,58 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
 
     def tray_icon_activated(self, reason):
         if reason == QSystemTrayIcon.DoubleClick:
-            self.showNormal()
-            self.activateWindow()
+            self.restore_from_tray()
+
+    def restore_from_tray(self):
+        # 保留收起前的最大化状态。
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
 
 
     def show_device(self):
         version = self.windowTitle().split('系统')[-1]
         self.deviceLabel.setText(version)
         self.deviceTitle.setText(self.device)
+        self.show_configuration()
 
     def set_running(self, running):
-        if running:
-            self.imageTimer.start()
-        else:
-            self.imageTimer.stop()
+        self._sync_preview()
         self.tray_start.setEnabled(not running)
         self.tray_stop.setEnabled(running)
         self.btnStartCheck.setEnabled(not running)
         self.btnStopCheck.setEnabled(running)
         self.runLabel.show_state('running' if running else 'idle')
         self.imageView.set_running(running)
+
+    def _sync_preview(self):
+        visible = self.isVisible() and not self.isMinimized()
+        self.runLabel.adjust_motion()
+        self.imageView.adjust_motion()
+        if self.worker:
+            self.worker.preview.enabled.value = visible
+        if visible and self.worker:
+            self.imageTimer.start()
+        else:
+            self.imageTimer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_preview()
+        self.ShowResult()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if hasattr(self, 'imageTimer'):
+            self._sync_preview()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QtCore.QEvent.WindowStateChange and hasattr(self, 'imageTimer'):
+            self._sync_preview()
+            if not self.isMinimized():
+                self.ShowResult()
 
     def open_log(self):
         url = QtCore.QUrl.fromLocalFile(str(Path('check.log').resolve()))
@@ -418,6 +516,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
     def toggle_follow(self):
         self.follow = not self.follow
         self.followLog.setText('暂停滚动' if self.follow else '继续滚动')
+        self.followLog.setIcon(QIcon(symbol('pause' if self.follow else 'play')))
         if self.follow:
             self.logTextBox.verticalScrollBar().setValue(self.logTextBox.verticalScrollBar().maximum())
 
@@ -438,8 +537,11 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
         QMessageBox.information(self, '清理归档日志', f'已清理 {count} 个日志文件')
 
     def closeEvent(self, event):
-        self.hide()
         event.ignore()
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.showMinimized()
+            return
+        self.hide()
         self.tray_icon.showMessage("提示", "AOI复判程序已最小化到系统托盘运行", QSystemTrayIcon.Information, 2000)
 
 
@@ -454,18 +556,16 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
             QApplication.instance().quit()
 
     def btnStartCheckClk(self):
-        if self.worker:
+        if self.worker or self.checking_start:
             return
         self.user_interacted = True
         self.auto_start_timer.stop()
         self.auto_start_countdown_timer.stop()
         self.restart_timer.stop()
         self.countdown_timer.stop()
-        if not (os.path.isdir(self.imagePath) and os.path.isdir(self.resPath)):
-            self.runLabel.show_state('error')
-            self.state.setText('路径不存在，请检查设置')
-            logging.error('路径不存在，请检查路径')
-            return
+        self._check_paths(start=True)
+
+    def _start_worker(self):
         try:
             self.worker = ReviewProcess(self.device, self.imagePath, self.resPath)
         except Exception:
@@ -474,18 +574,26 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
             self.state.setText('启动失败，请检查日志')
             return
         self.set_running(True)
-        self.state.setText(f'正在监控设备输出    /    OK 范围  {self.okRange}')
+        self.state.setText('正在监控设备输出')
         self.show_device()
         self.dataTimer.start(1000)
         self.ShowResult()
         logging.info('已启动复判，设备 %s', self.device)
 
     def btnStopCheckClk(self):
+        if self.checking_start:
+            self.path_ticket += 1
+            self.pending_paths = None
+            self.checking_start = False
+            self.set_running(False)
+            self.state.setText('已取消启动')
+            return
         if not self.worker:
             return
         self.worker.close()
         self.worker = None
         self.dataTimer.stop()
+        self.show_device()
         self.set_running(False)
         self.show_default_image()
         self.ShowResult()
@@ -493,7 +601,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
 
         self.runLabel.show_state('restart')
         self.countdown_seconds = 30
-        self.state.setText('已停止复判，将在 30 秒后自动重启')
+        self.state.setText('30 秒后自动重启复判')
         self.countdown_timer.start(1000)
         self.restart_timer.start(30000)
 
@@ -503,13 +611,15 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
             status = self.worker.process.exitcode
             self.worker.close()
             self.worker = None
+            self.show_device()
             self.set_running(False)
             self.dataTimer.stop()
             self.show_default_image()
             self.runLabel.show_state('error')
             self.state.setText('复判进程已退出，请检查日志')
             logging.error('复判进程已退出，退出码 %s', status)
-        if self.stats_busy:
+        # 隐藏时仍检查子进程存活和错误，统计在窗口恢复后增量补齐。
+        if self.stats_busy or not self.isVisible() or self.isMinimized():
             return
         try:
             if self.history.signature() == self.last_signature:
@@ -543,6 +653,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
     def open_settings_dialog(self):
         dialog = SettingsDialog(self)
         if dialog.exec_() == QDialog.Accepted:
+            previous = self.imagePath, self.resPath, self.okRange, self.collect, self.device
             self.imagePath, self.resPath = [edit.text().strip() for edit in dialog.paths]
             self.okRange = float(dialog.ok_range_combo.currentText().strip())
             self.collect = dialog.collect_combo.currentIndex()
@@ -551,19 +662,24 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
             if self.autoStart != auto and set_auto_start(bool(auto)):
                 self.autoStart = auto
                 self.update_tray_auto_start_action()
-            self.saveConfig()
-            if not self.worker:
+            if not self.saveConfig():
+                self.imagePath, self.resPath, self.okRange, self.collect, self.device = previous
+                dialog.deleteLater()
+                return
+            self.actionMotion.setChecked(dialog.motion_toggle.isChecked())
+            if self.worker:
+                # 正在使用的设备与路径仍然显示旧值，直到下一次启动。
+                self.thresholdValue.setText(str(self.okRange))
+                self.collectValue.setText('开启' if self.collect else '关闭')
+            else:
                 self.show_device()
-            if not self.user_interacted and not self.worker:
                 self.auto_start_timer.stop()
                 self.auto_start_countdown_timer.stop()
-                if os.path.isdir(self.imagePath) and os.path.isdir(self.resPath):
-                    self.auto_start_seconds = 60
-                    self.state.setText('系统将在 60 秒后自动启动复判')
-                    self.auto_start_timer.start(60000)
-                    self.auto_start_countdown_timer.start(1000)
-                else:
-                    self.state.setText('请先配置系统参数（图片路径、结果路径）')
+                if self.checking_start or not self.user_interacted:
+                    self._check_paths(start=self.checking_start)
+                elif not self.restart_timer.isActive():
+                    self.runLabel.show_state('idle')
+                    self.state.setText('设置已保存，等待启动')
         dialog.deleteLater()
 
     def open_data_query_dialog(self):
@@ -579,10 +695,11 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
             return
         frame = self.worker.preview.take()
         if frame:
-            data, width, height, caption = frame
+            data, width, height, caption, captured = frame
             image = QtGui.QImage(data, width, height, width * 3, QtGui.QImage.Format_RGB888)
             result, separator, filename = caption.partition('   /   ')
-            self.show_frame(QPixmap.fromImage(image), result if separator else '', filename or caption)
+            self.show_frame(QPixmap.fromImage(image), result if separator else '', filename or caption,
+                            datetime.fromtimestamp(captured).strftime('%H:%M:%S'))
 
     def show_custom_error_message(self, error_line):
         if self.error_dialog_is_visible:
@@ -607,7 +724,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
 
 
     def update_log(self):
-        if not self.follow:
+        if not self.follow or not self.isVisible() or self.isMinimized():
             error = self.screen_log.pop_error()
             if error:
                 self.show_custom_error_message(error)
@@ -650,20 +767,38 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
             "AutoStart": str(self.autoStart)
         }
         path = Path(self.configFilePath)
+        temp = None
         try:
             original, encoding = read_config_text(path) if path.exists() else ('', 'gbk')
             lines = []
+            written = set()
             for line in original.splitlines():
                 key = line.partition('=')[0].strip()
                 if key in fields_to_save:
-                    line = f'{key}={fields_to_save.pop(key)}'
+                    if key in written:
+                        continue
+                    written.add(key)
+                    line = f'{key}={fields_to_save[key]}'
                 lines.append(line)
-            lines.extend(f'{key}={value}' for key, value in fields_to_save.items())
+            lines.extend(f'{key}={value}' for key, value in fields_to_save.items() if key not in written)
             content = ('\n'.join(lines) + '\n').encode(encoding)
-            path.write_bytes(content)
+            # 子进程可能正在读取阈值，不能让它读到被截断或只写了一半的配置。
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+                temp = Path(output.name)
+                output.write(content)
+            os.replace(temp, path)
+            temp = None
             logging.info('配置文件 %s 已更新', path)
+            return True
         except (OSError, UnicodeError) as exc:
             logging.error('保存配置文件失败 %s', exc)
+            return False
+        finally:
+            if temp is not None:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError as exc:
+                    logging.warning('清理临时配置失败 %s', exc)
 
 
 if __name__ == "__main__":

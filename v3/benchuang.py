@@ -1,3 +1,4 @@
+from utils import read_device_settings
 from review_preview import publish
 from history_store import write_to_history
 import cv2
@@ -102,58 +103,8 @@ model.eval()
 
 
 def read_threshold_from_config(config_path='config.txt'):
-    default_okrange = 0.5
-    default_collect = 0
-    default_lag = 1.0  # 新增 lag 默认值，使用浮点数以兼容小数秒
-    
-    okrange_found = False
-    collect_found = False
-    lag_found = False  # 新增 lag 查找标志
-    
-    # 初始化变量，防止文件存在但某项缺失时引发 UnboundLocalError
-    okrange_value = default_okrange
-    collect_value = default_collect
-    lag_value = default_lag
+    return read_device_settings(config_path, 0.5, with_lag=True)
 
-    try:
-        if not os.path.exists(config_path):
-            with open(config_path, 'w') as f:
-                f.write(f"okRange={default_okrange}\n")
-                f.write(f"collect={default_collect}\n")
-                f.write(f"lag={default_lag}\n")
-            return default_okrange, default_collect, default_lag
-            
-        with open(config_path, 'r') as f:
-            lines = f.readlines()
-            for line in lines:
-                line = line.strip()
-                if not line or '=' not in line:
-                    continue
-                if line.startswith("okRange"):
-                    _, val = line.split("=")
-                    okrange_value = float(val)
-                    okrange_found = True
-                elif line.startswith("collect"):
-                    _, val = line.split("=")
-                    collect_value = int(val)
-                    collect_found = True
-                elif line.startswith("lag"):
-                    _, val = line.split("=")
-                    lag_value = float(val)
-                    lag_found = True
-                    
-        with open(config_path, 'a') as f:
-            if not okrange_found:
-                f.write(f"okRange={default_okrange}\n")
-            if not collect_found:
-                f.write(f"collect={default_collect}\n")
-            if not lag_found:
-                f.write(f"lag={default_lag}\n")
-                
-        return okrange_value, collect_value, lag_value
-    except Exception as e:
-        logging.error(f"配置读取失败: {e}")
-        return default_okrange, default_collect, default_lag
 
 def copy_image_with_suffix(src_path, dest_folder, ngtype, result):
     """将图片按 {原文件名}_{NG_NAME}_{FLAG}.jpg 命名拷贝到目标文件夹"""
@@ -178,25 +129,32 @@ def process_all_files(check, directory, xmlPath):
     okPath = os.path.join(historyPath, 'OK')
     ngPath = os.path.join(historyPath, 'NG')
     resPath = os.path.join(parent_dir, 'AI')
+    os.makedirs(resPath, exist_ok=True)
     os.makedirs(historyPath, exist_ok=True)
     os.makedirs(okPath, exist_ok=True)
     os.makedirs(ngPath, exist_ok=True)
     logging.info("当前复判结果归档路径：%s", historyPath)
     
-    # 接收新增的 lag 参数
-    okrange, collect, lag = read_threshold_from_config()
-
     while check:
-        items = os.listdir(directory)
-        folders = [item for item in items if os.path.isdir(os.path.join(directory, item))]
-        if not folders:
+        # 已归档的板仍可能留有图片，跳过没有待处理 CSV 的目录。
+        checkPath = None
+        with os.scandir(directory) as folders:
+            for folder in folders:
+                if not folder.is_dir():
+                    continue
+                try:
+                    with os.scandir(folder.path) as files:
+                        if any(f.name.endswith(".csv") and f.is_file() for f in files):
+                            checkPath = folder.path
+                            break
+                except FileNotFoundError:
+                    continue
+        if not checkPath:
             time.sleep(2)
             continue
 
-        # 获取当前处理的文件夹名
-        current_folder_name = folders[0]
-        checkPath = os.path.join(directory, current_folder_name)  # 使用 current_folder_name
-        
+        okrange, collect, lag = read_threshold_from_config()
+        current_folder_name = os.path.basename(checkPath)
         # --- 新增的延时逻辑 ---
         logging.info(f"扫描到复判文件夹: {current_folder_name}，等待 {lag} 秒以确保 CSV 文件输出完全...")
         time.sleep(lag)
@@ -321,10 +279,4 @@ def process_all_files(check, directory, xmlPath):
             shutil.copy(csvPath, historyPath)
             os.remove(csvPath)
             logging.info("复判完成")
-            if False:
-                try:
-                    shutil.rmtree(checkPath)
-                    logging.info(f"已删除文件夹: {checkPath}")
-                except Exception as e:
-                    logging.error(f"删除文件夹失败: {e}")
         time.sleep(2)

@@ -1,3 +1,4 @@
+from utils import read_device_settings
 from review_preview import publish
 from history_store import write_to_history
 import cv2
@@ -40,36 +41,8 @@ def cv2_imread_safe(file_path):
 
 
 def read_threshold_from_config(config_path='config.txt'):
-    default_okrange = 0.5
-    default_collect = 0
-    okrange_found = False
-    collect_found = False
-    try:
-        if not os.path.exists(config_path):
-            with open(config_path, 'w') as f:
-                f.write(f"okRange={default_okrange}\n")
-                f.write(f"collect={default_collect}\n")
-            return default_okrange, default_collect
-        with open(config_path, 'r') as f:
-            lines = f.readlines()
-            for line in lines:
-                if line.startswith("okRange"):
-                    _, val = line.strip().split("=")
-                    okrange_value = float(val)
-                    okrange_found = True
-                elif line.startswith("collect"):
-                    _, val = line.strip().split("=")
-                    collect_value = int(val)
-                    collect_found = True
-        with open(config_path, 'a') as f:
-            if not okrange_found:
-                f.write(f"okRange={default_okrange}\n")
-            if not collect_found:
-                f.write(f"collect={default_collect}\n")
-        return okrange_value, collect_value
-    except Exception as e:
-        logging.error(f"配置读取失败: {e}")
-        return default_okrange, default_collect
+    return read_device_settings(config_path, 0.5)
+
 
 def copy_image_with_suffix(src_path, dest_folder, ngtype, result):
     """归档图片"""

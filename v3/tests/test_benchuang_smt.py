@@ -54,6 +54,29 @@ class SMTReviewTest(unittest.TestCase):
         self.assertTrue(all(r["PARTCODE"] == "08730004-002" and not r["ALGO_TYPE"] for r in rows))
         return [r["FLAG"] for r in rows], infer.call_count
 
+    def test_settings_are_refreshed_between_boards(self):
+        smt = self.smt
+        board1, board2 = Path("one"), Path("two")
+        seen = []
+        config = Path("config.txt")
+        config.write_text("okRange=0.8\ncollect=0\nlag=0\nmax=0\n")
+
+        def process(folder, xml_root, models, settings, *args):
+            seen.append((folder, settings))
+            config.write_text("okRange=0.99\ncollect=1\nlag=0\nmax=0\n")
+            return True
+
+        class Done(Exception):
+            pass
+
+        with patch.object(ReviewModels, "refresh"), \
+                patch.object(smt, "_scan_folders", side_effect=[[(0, board1), (0, board2)], Done]), \
+                patch.object(smt, "_process_folder", side_effect=process), \
+                patch.object(smt, "POLL_SECONDS", 0):
+            with self.assertRaises(Done):
+                smt.process_all_files(1, "input", "xml")
+        self.assertEqual(seen, [(board1, (.8, 0, 0., 0)), (board2, (.99, 1, 0., 0))])
+
     def test_share_only_within_the_same_board_array_part_and_model(self):
         self.configure((r"^C\d+_", "^0873", r"l_lift\s_no_solder", self.rc))
         self.assertEqual(self.process(), (["AIOK", "AIOK"], 1))

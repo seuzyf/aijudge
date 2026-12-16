@@ -768,8 +768,6 @@ def process_all_files(check, directory, xmlPath):
         models = ReviewModels(RULES_PATH, yolo_obb_session, smt=True)
         models.refresh(startup=True)
         logging.info("[SMT] 输入=%s XML=%s 规则=%s 输出=%s", root, xml_root, RULES_PATH, output)
-        settings = read_threshold_from_config()
-        lag = settings[2]
         retry_after = {}
         while check:
             try:
@@ -780,9 +778,11 @@ def process_all_files(check, directory, xmlPath):
                 for modified, folder in folders:
                     if not check:
                         break
-                    if time.time() - modified < lag:
-                        continue
                     if folder in retry_after and retry_after[folder][0] == modified:
+                        continue
+                    # 每块板开始前读取一次本机配置，同一块板的所有 CSV 使用同一阈值。
+                    settings = read_threshold_from_config()
+                    if time.time() - modified < settings[2]:
                         continue
                     try:
                         if not _process_folder(folder, xml_root, models, settings, history, output, stage):

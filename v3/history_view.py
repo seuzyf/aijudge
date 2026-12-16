@@ -95,6 +95,8 @@ class DataQueryDialog(W.QDialog):
         head.addWidget(self.task)
         layout.addLayout(head)
         self.metrics = Metrics(query=True)
+        if hasattr(parent, 'actionMotion'):
+            self.metrics.set_motion(parent.actionMotion.isChecked())
         layout.addLayout(self.metrics)
         box, filters = panel(True, pad=12)
         self.start_date_edit = CalendarField(calendarPopup=True)

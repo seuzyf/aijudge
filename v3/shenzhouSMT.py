@@ -1,3 +1,4 @@
+from utils import read_device_settings
 from review_preview import publish
 from history_store import write_to_history
 import torch
@@ -48,41 +49,8 @@ except Exception as e:
 
 # ================== 读取阈值配置 ==================
 def read_threshold_from_config(config_path='config.txt'):
-    default_okrange = 0.9
-    default_collect = 0
-    okrange_found = False
-    collect_found = False
-    try:
-        if not os.path.exists(config_path):
-            logging.info(f"配置文件 {config_path} 不存在，创建并写入默认值 okRange={default_okrange}, collect={default_collect}")
-            with open(config_path, 'w') as file:
-                file.write(f"okRange={default_okrange}\n")
-                file.write(f"collect={default_collect}\n")
-            return default_okrange, default_collect
-        okrange_value = default_okrange
-        collect_value = default_collect
-        with open(config_path, 'r') as file:
-            lines = file.readlines()
-            for line in lines:
-                if line.startswith("okRange"):
-                    _, value = line.strip().split("=")
-                    okrange_value = float(value)
-                    okrange_found = True
-                elif line.startswith("collect"):
-                    _, value = line.strip().split("=")
-                    collect_value = int(value)
-                    collect_found = True
-        with open(config_path, 'a') as file:
-            if not okrange_found:
-                logging.info(f"补全 okRange 字段，默认值 {default_okrange}")
-                file.write(f"okRange={default_okrange}\n")
-            if not collect_found:
-                logging.info(f"补全 collect 字段，默认值 {default_collect}")
-                file.write(f"collect={default_collect}\n")
-        return okrange_value, collect_value
-    except Exception as e:
-        logging.error(f"读取配置文件失败: {e}，使用默认值")
-        return default_okrange, default_collect
+    return read_device_settings(config_path, 0.9)
+
 
 def copy_image_with_suffix(src_path, dest_folder, result, probability):
     prob_str = f"{probability:.4f}".replace('.', '_')
@@ -110,11 +78,10 @@ def process_all_files(check, directory, resPath):
     logging.info("标识文件生成路径：%s", distPath)
     logging.info("结果文件扫描路径：%s", resPath)
 
-    ok_threshold, collect_enabled = read_threshold_from_config()
-
     while check:
         for filename in os.listdir(txtPath):
             if filename.endswith(".txt"):
+                ok_threshold, collect_enabled = read_threshold_from_config()
                 txt_path = os.path.join(txtPath, filename)
                 with open(txt_path, 'r') as file:
                     lines = file.readlines()

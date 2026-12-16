@@ -1,3 +1,4 @@
+from utils import read_device_settings
 from review_preview import publish
 from history_store import write_to_history
 import re
@@ -72,54 +73,8 @@ def find_and_click_icon(icon_path, confidence=0.8):
         return False
 
 def read_threshold_from_config(config_path='config.txt'):
-    """
-    从 config.txt 文件中读取 OKrange 和 collect 配置。
-    如果文件不存在或未指定字段，则创建文件并写入默认值。
-    """
-    default_okrange = 0.5
-    default_collect = 0  # 默认关闭图片收集功能
-    okrange_found = False
-    collect_found = False
+    return read_device_settings(config_path, 0.5)
 
-    try:
-        # 检查文件是否存在
-        if not os.path.exists(config_path):
-            logging.info(f"配置文件 {config_path} 不存在，正在创建并写入默认值 okRange={default_okrange}, collect={default_collect}")
-            with open(config_path, 'w') as file:
-                file.write(f"okRange={default_okrange}\n")
-                file.write(f"collect={default_collect}\n")
-            return default_okrange, default_collect
-
-        # 读取文件内容
-        okrange_value = default_okrange
-        collect_value = default_collect
-
-        with open(config_path, 'r') as file:
-            lines = file.readlines()
-            for line in lines:
-                if line.startswith("okRange"):
-                    _, value = line.strip().split("=")
-                    okrange_value = float(value)
-                    okrange_found = True
-                elif line.startswith("collect"):
-                    _, value = line.strip().split("=")
-                    collect_value = int(value)
-                    collect_found = True
-
-        # 如果文件中未找到字段，则追加默认值
-        with open(config_path, 'a') as file:
-            if not okrange_found:
-                logging.info(f"配置文件 {config_path} 中未找到 okRange 字段，正在追加默认值 okRange={default_okrange}")
-                file.write(f"okRange={default_okrange}\n")
-            if not collect_found:
-                logging.info(f"配置文件 {config_path} 中未找到 collect 字段，正在追加默认值 collect={default_collect}")
-                file.write(f"collect={default_collect}\n")
-
-        return okrange_value, collect_value
-
-    except Exception as e:
-        logging.error(f"读取或更新配置文件失败: {e}，默认使用阈值 okRange={default_okrange}, collect={default_collect}")
-        return default_okrange, default_collect
 
 def copy_image_with_suffix(src_path, dest_folder, result):
     """
@@ -436,10 +391,9 @@ def process_bzmd_file(input_path):
                 else:
                     outfile.write(line)
             elif line.lstrip().startswith('<inspectWindowResult appData='):
-                # 拼接完整图片路径
-                image_path = os.path.join(image_dir, bitmap.replace(".JPG", "_Color.JPG"))
-                # 获取图片文件名
-                image_name = os.path.basename(image_path)
+                # 非 ECD 窗口也要取本行 Bitmap，不能沿用前一个窗口的图片。
+                match = re.search(r'(?:appData="|;)Bitmap,([^;"]+)', line)
+                image_name = os.path.basename(match[1].replace(".JPG", "_Color.JPG")) if match else ''
                 # 写入历史记录
                 write_to_history(task_order, program_name, board_code, image_name, "非ecd", "非ECD未判定")
                 all_ok = False

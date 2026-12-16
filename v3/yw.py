@@ -1,3 +1,4 @@
+from utils import read_device_settings
 from review_preview import publish
 from history_store import write_to_history
 import cv2
@@ -134,49 +135,9 @@ def fast_inference_with_early_stop(image_tensor, model, gallery_tensor, threshol
 
 
 def read_threshold_from_config(config_path='config.txt'):
-    default_okrange = 0.5
-    default_collect = 0
-    default_lag = 1.0 
-    
-    okrange_found, collect_found, lag_found = False, False, False
-    okrange_value, collect_value, lag_value = default_okrange, default_collect, default_lag
+    threshold, collect, lag = read_device_settings(config_path, 0.5, with_lag=True)
+    return max(0.0, min(1.0, threshold)), collect, lag
 
-    try:
-        if not os.path.exists(config_path):
-            with open(config_path, 'w') as f:
-                f.write(f"okRange={default_okrange}\n")
-                f.write(f"collect={default_collect}\n")
-                f.write(f"lag={default_lag}\n")
-            return default_okrange, default_collect, default_lag
-            
-        with open(config_path, 'r') as f:
-            for line in f.readlines():
-                line = line.strip()
-                if not line or '=' not in line:
-                    continue
-                if line.startswith("okRange"):
-                    _, val = line.split("=")
-                    okrange_value = float(val)
-                    okrange_value = max(0.0, min(1.0, okrange_value)) 
-                    okrange_found = True
-                elif line.startswith("collect"):
-                    _, val = line.split("=")
-                    collect_value = int(val)
-                    collect_found = True
-                elif line.startswith("lag"):
-                    _, val = line.split("=")
-                    lag_value = float(val)
-                    lag_found = True
-                    
-        with open(config_path, 'a') as f:
-            if not okrange_found: f.write(f"okRange={default_okrange}\n")
-            if not collect_found: f.write(f"collect={default_collect}\n")
-            if not lag_found: f.write(f"lag={default_lag}\n")
-                
-        return okrange_value, collect_value, lag_value
-    except Exception as e:
-        logging.error(f"配置读取失败: {e}")
-        return default_okrange, default_collect, default_lag
 
 def copy_image_with_suffix(src_path, dest_folder, ngtype, result):
     base_name, ext = os.path.splitext(os.path.basename(src_path))

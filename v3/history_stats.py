@@ -163,6 +163,8 @@ def _refresh(db, path, sig):
                ','.join(f'{field} TEXT' for field in _FIELDS) + ', ts TEXT)')
     db.execute('CREATE INDEX IF NOT EXISTS by_board ON records(barcode,ts)')
     db.execute('CREATE INDEX IF NOT EXISTS by_time ON records(ts)')
+    # 最新任务统计按 trim(task) 精确匹配，并按条码、时间归并。
+    db.execute('CREATE INDEX IF NOT EXISTS by_task_board ON records(trim(task),barcode,ts)')
     db.execute('CREATE TABLE IF NOT EXISTS counts (barcode TEXT PRIMARY KEY, '
                'w INTEGER, wp INTEGER, d INTEGER, dp INTEGER, b INTEGER, bp INTEGER)')
     state = db.execute('SELECT data FROM sync_state WHERE id=1').fetchone()
@@ -233,9 +235,15 @@ class History:
         select = f'SELECT {_FIELDS_SQL},ts FROM records'
         key = sig, start, end, field, text
         if self.query_key != key:
-            count, latest, dated = db.execute(
-                'SELECT count(*),max(rowid),max(ts) FROM records' + where, params).fetchone()
-            task = db.execute('SELECT task FROM records WHERE rowid=?', (latest,)).fetchone() if count else None
+            if where:
+                count, dated = db.execute(
+                    'SELECT count(*),max(ts) FROM records' + where, params).fetchone()
+            else:
+                # 无筛选时让 SQLite 使用专用 count(*)，避免扫描每行计算两个 max。
+                count = db.execute('SELECT count(*) FROM records').fetchone()[0]
+                dated = None
+            task = db.execute('SELECT task FROM records' + where +
+                              ' ORDER BY rowid DESC LIMIT 1', params).fetchone() if count else None
             task = task[0].strip() if task else ''
             if task.casefold() in ('unknown', 'nan'):
                 task = ''

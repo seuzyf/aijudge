@@ -1,3 +1,4 @@
+from utils import read_device_settings
 from review_preview import publish
 from history_store import write_to_history
 import torch
@@ -92,48 +93,8 @@ model.load_state_dict(torch.load('./model/shenzhou.pth'))
 model.eval()
 
 def read_threshold_from_config(config_path='config.txt'):
-    """
-    从 config.txt 文件中读取 OKrange 和 collect 配置。
-    如果文件不存在或未指定字段，则创建文件并写入默认值。
-    """
-    default_okrange = 0.9
-    default_collect = 0  # 默认关闭图片收集功能
-    okrange_found = False
-    collect_found = False
-    try:
-        # 检查文件是否存在
-        if not os.path.exists(config_path):
-            logging.info(f"配置文件 {config_path} 不存在，正在创建并写入默认值 okRange={default_okrange}, collect={default_collect}")
-            with open(config_path, 'w') as file:
-                file.write(f"okRange={default_okrange}\n")
-                file.write(f"collect={default_collect}\n")
-            return default_okrange, default_collect
-        # 读取文件内容
-        okrange_value = default_okrange
-        collect_value = default_collect
-        with open(config_path, 'r') as file:
-            lines = file.readlines()
-            for line in lines:
-                if line.startswith("okRange"):
-                    _, value = line.strip().split("=")
-                    okrange_value = float(value)
-                    okrange_found = True
-                elif line.startswith("collect"):
-                    _, value = line.strip().split("=")
-                    collect_value = int(value)
-                    collect_found = True
-        # 如果文件中未找到字段，则追加默认值
-        with open(config_path, 'a') as file:
-            if not okrange_found:
-                logging.info(f"配置文件 {config_path} 中未找到 okRange 字段，正在追加默认值 okRange={default_okrange}")
-                file.write(f"okRange={default_okrange}\n")
-            if not collect_found:
-                logging.info(f"配置文件 {config_path} 中未找到 collect 字段，正在追加默认值 collect={default_collect}")
-                file.write(f"collect={default_collect}\n")
-        return okrange_value, collect_value
-    except Exception as e:
-        logging.error(f"读取或更新配置文件失败: {e}，默认使用阈值 okRange={default_okrange}, collect={default_collect}")
-        return default_okrange, default_collect
+    return read_device_settings(config_path, 0.9)
+
 
 def copy_image_with_suffix(src_path, dest_folder, result, probability):
     """
@@ -179,13 +140,10 @@ def process_all_files(check, directory, resPath):
     logging.info("标识文件生成路径：%s,", distPath)
     logging.info("结果文件扫描路径：%s,", resPath)
 
-    # 读取阈值和收集配置
-    ok_threshold, collect_enabled = read_threshold_from_config()
-    ng_threshold = 1 - ok_threshold  # NG 的阈值为 1 - OKrange
-
     while check:
         for filename in os.listdir(txtPath):
             if filename.endswith(".txt"):
+                ok_threshold, collect_enabled = read_threshold_from_config()
                 txt_path = os.path.join(txtPath, filename)
                 with open(txt_path, 'r') as file:
                     lines = file.readlines()
