@@ -91,9 +91,9 @@ OBB_CLASS_NAMES = [
 ]
 assert len(OBB_CLASS_NAMES) == 226, f"OBB 类别数应为 226，实际 {len(OBB_CLASS_NAMES)}"
 
-OBB_EXIST_ALGO_TYPES = set()                          # 已停用（原 {'1','2','9'}），保留以后扩展
-OBB_ANGLE_ALGO_TYPES = {'6'}                     # 仅 6 使用 OBB 角度检测（Type 3 已改 CLS）
-CLS_ALGO_TYPES       = {'0', '1', '2', '3','4', '5', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16'} # 二分类（0 仅 Mount；1/2/9 从 OBB 改 CLS）
+OBB_EXIST_ALGO_TYPES = set()                          # 已停用（原 {'1','2','9'}）
+OBB_ANGLE_ALGO_TYPES = {'6'}                     # 仅 3 和 6 使用 OBB
+CLS_ALGO_TYPES       = {'0', '1', '2', '3','4', '5', '7', '8', '9', '10'} # 二分类（0 仅 Mount；1/2/9 从 OBB 改 CLS）
 
 CLS_IMG_SIZE      = 224    # 二分类输入尺寸
 DEFAULT_ANGLE_TOL = 20.0   # 角度判定默认容差（度）
@@ -278,6 +278,16 @@ class FS:
             return False
 
     @staticmethod
+    def rmdir(path):
+        try:
+            os.rmdir(path)
+            FileOpLogger.log("删除空目录", src=path)
+            return True
+        except Exception as e:
+            FileOpLogger.log("删除空目录失败", src=path, result=str(e), level=logging.WARNING)
+            return False
+
+    @staticmethod
     def replace(src, dst):
         try:
             os.replace(src, dst)
@@ -285,6 +295,16 @@ class FS:
             return True
         except Exception as e:
             FileOpLogger.log("原子替换失败", src=src, dst=dst, result=str(e), level=logging.WARNING)
+            return False
+
+    @staticmethod
+    def move(src, dst):
+        try:
+            shutil.move(src, dst)
+            FileOpLogger.log("移动", src=src, dst=dst)
+            return True
+        except Exception as e:
+            FileOpLogger.log("移动失败", src=src, dst=dst, result=str(e), level=logging.WARNING)
             return False
 
     @staticmethod
@@ -1059,6 +1079,34 @@ def _write_shopfloor_xml(shopfloor_dir, board_code, timestamp_str, raw_path,
     sf_content += f'</Board>'
     FS.write_text(sf_filepath, sf_content, encoding='utf-8')
     return sf_filepath, sf_content
+
+
+def _count_ng_windows(xml_path):
+    try:
+        tree = ET.parse(xml_path)
+        root = tree.getroot()
+    except Exception as e:
+        logging.warning(f"[窗口统计] XML 解析失败: {xml_path}, 错误: {e}")
+        return 0
+
+    container_nodes = root.findall('.//RawDataContainer') or root.findall('.//RAWDATACONTAINER')
+    loop_nodes = container_nodes if container_nodes else (root.findall('.//PartData') or root.findall('.//PARTDATA'))
+
+    total_enabled = 0
+    for node in loop_nodes:
+        window_nodes = (node.findall('.//WindowData')
+                        or node.findall('.//WINDOWDATA')
+                        or node.findall('.//windowdata'))
+        for window in window_nodes:
+            enable_node = None
+            for e_tag in ['ENABLE', 'Enable', 'enable', 'IsEnable']:
+                enable_node = window.find(e_tag)
+                if enable_node is not None:
+                    break
+            if (enable_node is not None and enable_node.text
+                    and enable_node.text.strip().lower() == 'true'):
+                total_enabled += 1
+    return total_enabled
 
 
 # ================= ★ OBB / CLS 推理辅助 =================
@@ -1847,15 +1895,13 @@ def safe_copytree_with_normalize(src_dir, dst_dir, max_retries=3, retry_delay=0.
     failed_files = []
     copied = 0
     skipped = 0
-    cleaned_ac = 0
     for root, _, files in os.walk(src_dir):
         rel_path = os.path.relpath(root, src_dir)
         target_dir = os.path.join(dst_dir, rel_path) if rel_path != '.' else dst_dir
         FS.makedirs(target_dir)
         for file in files:
             src_file = os.path.join(root, file)
-            norm_name = _normalize_filename(file)
-            dst_file = os.path.join(target_dir, norm_name)
+            dst_file = os.path.join(target_dir, file)
             try:
                 if os.path.exists(dst_file):
                     s_md5 = _file_md5(src_file)
@@ -1869,18 +1915,8 @@ def safe_copytree_with_normalize(src_dir, dst_dir, max_retries=3, retry_delay=0.
                 copied += 1
             else:
                 failed_files.append(file if rel_path == '.' else f"{rel_path}/{file}")
-        try:
-            for df in os.listdir(target_dir):
-                df_path = os.path.join(target_dir, df)
-                if os.path.isfile(df_path) and _normalize_filename(df) != df:
-                    norm_path = os.path.join(target_dir, _normalize_filename(df))
-                    if os.path.exists(norm_path):
-                        if FS.remove(df_path):
-                            cleaned_ac += 1
-        except Exception:
-            pass
-    FileOpLogger.log("目录归一化复制汇总", src=src_dir, dst=dst_dir,
-                     extra=f"复制={copied}, 跳过={skipped}, 清理_AC={cleaned_ac}, 失败={len(failed_files)}")
+    FileOpLogger.log("目录复制汇总", src=src_dir, dst=dst_dir,
+                     extra=f"复制={copied}, 跳过={skipped}, 失败={len(failed_files)}")
     return (len(failed_files) == 0, failed_files)
 
 
