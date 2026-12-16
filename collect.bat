@@ -101,6 +101,10 @@ ver >> "%REPORT%" 2>&1
 >>"%REPORT%" echo 当前用户: %USERNAME%
 >>"%REPORT%" echo 程序目录: %APPDIR%
 >>"%REPORT%" echo 系统时间: %date% %time%
+>>"%REPORT%" echo.
+>>"%REPORT%" echo   内存 (KB) 与页面文件:
+wmic OS get TotalVisibleMemorySize,FreePhysicalMemory 2>nul >> "%REPORT%"
+wmic pagefile get AllocatedBaseSize,CurrentUsage 2>nul >> "%REPORT%"
 
 rem ---------------------------------------------------------------
 >>"%REPORT%" echo.
