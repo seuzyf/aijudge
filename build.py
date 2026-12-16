@@ -1,3 +1,4 @@
+from importlib.util import find_spec
 import subprocess
 import os
 import shutil
@@ -44,6 +45,7 @@ MODULES_TO_HIDE_IMPORT = [
     "benchuang",
     "benchuangSMT",
     "benchuangv2",
+    "openpyxl",
     "saki",
     "ky",
     "yw",
@@ -54,6 +56,13 @@ MODULES_TO_HIDE_IMPORT = [
 if not os.path.exists(ICON_FILE):
     print(f"❌ 错误：图标文件 {ICON_FILE} 不存在！请准备一个 icon.ico 放在 img 文件夹中。")
     exit(1)
+
+# 规则表必须在 EXE 旁边可编辑。
+rules_file = "benchuang_rules.xlsx"
+if find_spec("openpyxl") is None:
+    raise SystemExit("打包环境缺少 openpyxl，请先执行 python -m pip install openpyxl")
+if not os.path.isfile(rules_file):
+    raise SystemExit(f"未找到规则表 {rules_file}")
 
 # 构建 PyInstaller 参数
 cmd = [
@@ -88,6 +97,8 @@ try:
     # 定义输出路径
     output_dir = os.path.join("dist", APP_NAME)
     
+    shutil.copy2(rules_file, output_dir)
+
     # 要复制的资源文件夹
     folders_to_copy = ["img", "model", "temp"]
 
