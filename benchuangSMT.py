@@ -1,20 +1,30 @@
 import csv
 from datetime import datetime
+from functools import lru_cache
 import io
 import logging
 import math
 import os
+from pathlib import Path
 import shutil
+import sys
+import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
+
 import cv2
 import numpy as np
 import onnxruntime as ort
-import pandas as pd
-from PyQt5.QtWidgets import QApplication, QWidget
-from ultralytics import YOLO
 
-os.environ["PADDLE_USE_MKLDNN"] = "0"  # 已无 Paddle 调用，保留不影响
+from benchuang_review import (
+    FOREIGN_MODEL_NAME, OBB_MODEL_NAME, ReviewModels, Stage, check_cls,
+    log_heartbeat, match_rules,
+)
+
+RULES_PATH = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().with_name("benchuangV4.xlsx")
+POLL_SECONDS = 0.5
+HEARTBEAT_SECONDS = 10
 
 # ✅ 兼容 Python 3.8 的日志配置（避免 force=True 或多行格式语法报错）
 root_logger = logging.getLogger()
@@ -95,7 +105,6 @@ OBB_CLASS_NAMES = [
 ]
 assert len(OBB_CLASS_NAMES) == 226, f"OBB 类别数应为 226，实际 {len(OBB_CLASS_NAMES)}"
 
-CLS_IMG_SIZE = 224
 DEFAULT_ANGLE_TOL = 20.0
 
 CAD_TO_IMAGE_ANGLE = {
@@ -111,7 +120,6 @@ CAD_TO_IMAGE_ANGLE = {
 # ================= 模型加载 =================
 providers = ["CPUExecutionProvider"]
 yolo_obb_session = None
-cls_session = None
 
 try:
     yolo_obb_session = ort.InferenceSession(
@@ -121,42 +129,24 @@ try:
 except Exception as e:
     logging.error(f"OBB模型加载失败: {e}")
 
-try:
-    cls_session = ort.InferenceSession(
-        "./model/benchuang_cls.onnx", providers=providers
-    )
-    logging.info("载入模型：奔创二分类模型 (ONNX) 成功")
-except Exception as e:
-    logging.error(f"分类模型加载失败: {e}")
 
-modelForeign = YOLO("./model/feiliao.pt")
-modelForeign.eval()
-logging.info("载入模型：异物检测模型 (feiliao.pt) 完成")
+@lru_cache(maxsize=1)
+def _foreign_model():
+    # 原来的固定异物模型不参与二分类模型热更新。未使用异物规则时不依赖 YOLO。
+    try:
+        from ultralytics import YOLO
+        model = YOLO("./model/feiliao.pt")
+        model.eval()
+        logging.info("载入异物检测模型 feiliao.pt 成功")
+        return model
+    except Exception:
+        logging.exception("异物检测模型加载失败，相关窗口保留 AING")
+        return None
+
 
 DISPLAY_FOLDER = "display"
 os.makedirs(DISPLAY_FOLDER, exist_ok=True)
 disp = 1
-
-
-# ✅ 安全删除文件夹函数（带重试机制，防止Windows文件占用导致删除失败）
-def safe_rmtree(path, retries=3, delay=1.0):
-    if not os.path.isdir(path):
-        return
-    for i in range(retries):
-        try:
-            shutil.rmtree(path)
-            logging.info(f"成功删除目录: {path}")
-            return
-        except Exception as e:
-            if i < retries - 1:
-                logging.warning(
-                    f"删除目录失败 (尝试 {i+1}/{retries}): {path}, 原因: {e}，等待重试..."
-                )
-                time.sleep(delay)
-            else:
-                logging.error(
-                    f"删除目录最终失败: {path}, 原因: {e}", exc_info=True
-                )
 
 
 # ================= OBB / CLS 推理辅助 =================
@@ -341,39 +331,20 @@ def _check_obb_angle(
     )
 
 
-def _check_cls(img_bgr, threshold):
-    """二分类 OK 概率 >= threshold"""
-    if cls_session is None:
-        return False, "cls_model_not_loaded"
-    if img_bgr is None:
-        return False, "cls_no_image"
-    try:
-        resized = cv2.resize(img_bgr, (CLS_IMG_SIZE, CLS_IMG_SIZE))
-        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-        x = rgb.astype(np.float32) / 255.0
-        x = (x - np.array([0.485, 0.456, 0.406], dtype=np.float32)) / np.array(
-            [0.229, 0.224, 0.225], dtype=np.float32
-        )
-        x = np.transpose(x, (2, 0, 1))
-        x = np.expand_dims(x, 0).astype(np.float32)
-
-        out_names = [o.name for o in cls_session.get_outputs()]
-        out_vals = cls_session.run(None, {cls_session.get_inputs()[0].name: x})
-        logits = (
-            out_vals[out_names.index("logits_defect")]
-            if "logits_defect" in out_names
-            else out_vals[0]
-        )
-
-        e = np.exp(logits - logits.max(axis=1, keepdims=True))
-        probs = e / e.sum(axis=1, keepdims=True)
-        ok_prob = float(probs[0, 1])
-        if ok_prob >= float(threshold):
-            return True, f"cls_ok(p={ok_prob:.4f})"
-        return False, f"cls_ng(p={ok_prob:.4f},th={threshold:.2f})"
-    except Exception as e:
-        logging.error(f"CLS 推理异常: {e}", exc_info=True)
-        return False, "cls_exception"
+def _check_foreign(image, threshold):
+    model = _foreign_model()
+    if model is None:
+        return False, "foreign_model_not_loaded"
+    cy, cx = image.shape[0] / 2.0, image.shape[1] / 2.0
+    for result in model.predict(image, conf=threshold, verbose=False):
+        if result.boxes is None:
+            continue
+        for box in result.boxes:
+            x1, y1, x2, y2 = map(int, box.xyxy[0])
+            class_id = int(box.cls[0].item())
+            if class_id != 2 and x1 <= cx <= x2 and y1 <= cy <= y2:
+                return False, f"foreign_ng(cls={class_id})"
+    return True, "foreign_ok"
 
 
 def copy_to_display_folder(image_path, result):
@@ -471,7 +442,8 @@ def read_threshold_from_config(config_path="config.txt"):
 
 def copy_image_with_suffix(src_path, dest_folder, ngtype, result):
     base_name, ext = os.path.splitext(os.path.basename(src_path))
-    ngtype_safe = str(ngtype).replace("/", "_")
+    ngtype_safe = str(ngtype).replace("/", "_").replace("\\", "_")
+    result = str(result).replace("/", "_").replace("\\", "_")
     base_filename = f"{base_name}_{ngtype_safe}_{result}{ext}"
     dest_path = os.path.join(dest_folder, base_filename)
     counter = 1
@@ -608,6 +580,73 @@ def write_to_history(
         logging.error(f"写入 history.csv 失败 (可能被Excel占用): {e}")
 
 
+def _read_csv(path):
+    """按文本读取，保留前导零、空单元格、条码和原始列顺序。"""
+    data = path.read_bytes()
+    try:
+        content = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        content = data.decode("gbk")
+    reader = csv.reader(io.StringIO(content, newline=""), strict=True)
+    header = next(reader, [])
+    columns = [name.strip().upper() for name in header]
+    missing = {"ARRAY", "PARTID", "NG_NAME", "FLAG"} - set(columns)
+    if missing or len(set(columns)) != len(columns):
+        raise ValueError(f"CSV 表头缺列或重复，缺少 {sorted(missing)}")
+    rows = []
+    for values in reader:
+        if not values:
+            continue
+        if len(values) != len(columns):
+            raise ValueError(f"第 {reader.line_num} 行列数不符，可能仍在写入")
+        rows.append(dict(zip(columns, values)))
+    return data, header, rows
+
+
+def _write_result(target, content):
+    # 避免维修站在写入过程中读到半份 CSV。
+    tmp = tempfile.NamedTemporaryFile(dir=target.parent, delete=False, suffix=".tmp")
+    temp_path = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(content)
+        os.replace(temp_path, target)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+
+def _archive_csv(source, original, header, rows, history, output):
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf)
+    writer.writerow(header)
+    writer.writerows(row.values() for row in rows)
+    content = buf.getvalue().encode("utf-8-sig")
+    if source.read_bytes() != original:
+        raise ValueError("复判期间 CSV 有更新，保留源文件，下轮重读")
+    _write_result(history / source.name, content)
+    _write_result(output / source.name, content)
+    if source.read_bytes() != original:
+        raise ValueError("归档期间 CSV 有更新，保留源文件，下轮重读")
+    source.unlink()
+
+
+def _xml_folder(root, board):
+    # 只在需要 XML 时查找，每板最多扫描一次。
+    if not root.is_dir():
+        return None
+    direct = root / board
+    if direct.is_dir():
+        return direct
+    with os.scandir(root) as entries:
+        groups = sorted((e.name for e in entries if e.is_dir()), reverse=True)
+    for group in groups:
+        candidate = root / group / board
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
 def get_angle_from_xml(xml_path):
     # 增加XML读取重试，防止XML正在写入
     for attempt in range(3):
@@ -655,462 +694,242 @@ def get_angle_from_xml(xml_path):
         return None
 
 
-def process_all_files(check, directory, xmlPath):
-    logging.info("当前复判xml读取路径：%s", xmlPath)
-    parent_dir = os.path.dirname(directory)
-    historyPath = os.path.join(parent_dir, "history")
-    okPath = os.path.join(historyPath, "OK")
-    ngPath = os.path.join(historyPath, "NG")
-    resPath = os.path.join(parent_dir, "AI")
+IMAGE_SUFFIXES = ("_AC.jpg", ".jpg", "_ac.jpg", "_AC.JPG", ".JPG", "_AC.png", ".png")
 
-    os.makedirs(historyPath, exist_ok=True)
-    os.makedirs(okPath, exist_ok=True)
-    os.makedirs(ngPath, exist_ok=True)
-    os.makedirs(resPath, exist_ok=True)
-    logging.info("当前复判结果归档路径：%s", historyPath)
 
-    global disp
-    disp = 1
-    os.makedirs(DISPLAY_FOLDER, exist_ok=True)
+def _valid_id(array, part):
+    return array and part and not any(c in array + part for c in "/\\:@")
 
-    okrange, collect, lag, max_ng = read_threshold_from_config()
 
-    while check:
-        try:
-            items = os.listdir(directory)
-            folders = [
-                item
-                for item in items
-                if os.path.isdir(os.path.join(directory, item))
-            ]
-        except Exception as e:
-            logging.error(f"读取主目录失败: {e}")
-            time.sleep(2)
-            continue
-
-        if not folders:
-            time.sleep(1)
-            continue
-
-        # 按时间正序排列（先生成的先处理，FIFO），防止新文件夹卡住导致旧文件夹饥饿
-        folders.sort(
-            key=lambda x: os.path.getmtime(os.path.join(directory, x)),
-            reverse=False,
-        )
-
-        # 遍历所有文件夹
-        for current_folder_name in folders:
-            checkPath = os.path.join(directory, current_folder_name)
-            imagePath = os.path.join(checkPath, "NGPartImage")
-
+def _read_image(folder, stem):
+    for attempt in range(4):
+        for suffix in IMAGE_SUFFIXES:
+            path = folder / (stem + suffix)
             try:
-                folder_mtime = os.path.getmtime(checkPath)
+                image = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
+            except (OSError, cv2.error):
+                continue
+            if image is not None:
+                return path, image
+        if attempt < 3:
+            time.sleep(0.5)
+    logging.warning("[SMT] 图片不可读 %s/%s，保留 AING", folder, stem)
+    return None, None
+
+
+class _BoardReview:
+    """一块板共用一个规则快照。同一器件按模型缓存推理结果，逐行写回。"""
+
+    def __init__(self, folder, xml_root, models, settings, history, stage):
+        self.folder = folder
+        self.xml_root = xml_root
+        self.history = history
+        self.stage = stage
+        self.threshold, self.collect, _, self.limit = settings
+        self.rules, self.sessions = models.refresh()
+        self.xml_checked = False
+        self.xml_folder = None
+        self.results = {}
+        self.routes = {}
+        self.reused = 0
+
+    def _predict(self, model, path, image):
+        if model == OBB_MODEL_NAME:
+            self.stage.set(f"查找角度 XML {self.folder.name}/{path.stem}")
+            if not self.xml_checked:
+                self.xml_folder = _xml_folder(self.xml_root, self.folder.name)
+                self.xml_checked = True
+            if self.xml_folder is None:
+                return False, "no_xml_subfolder"
+            angle = get_angle_from_xml(self.xml_folder / (path.stem + ".xml"))
+            expected = _map_cad_to_image_angle(angle)
+            if expected is None:
+                return False, "no_expected_angle"
+            self.stage.set(f"OBB复判 {path.stem}")
+            return _check_obb_angle(image, expected, conf_thres=self.threshold)
+        self.stage.set(f"模型复判 {path.stem} {model}")
+        if model == FOREIGN_MODEL_NAME:
+            return _check_foreign(image, self.threshold)
+        return check_cls(image, self.threshold, self.sessions.get(model))
+
+    def review(self, rows):
+        # 保留 CSV 原顺序和字段文本。先逐行判定是否允许，再复用同一器件的模型结果。
+        for row in rows:
+            row["FLAG"] = "AING"
+        if not self.rules:
+            logging.warning("[SMT] 未加载有效规则，本次全部保留 AING")
+            return
+        if self.limit > 0 and len(rows) > self.limit:
+            logging.warning("[SMT] 缺陷数 %d 超过 max=%d，全部保留 AING", len(rows), self.limit)
+            return
+        for row in rows:
+            ref = row.get("REFID", "").strip()
+            code = row.get("PARTCODE", "").strip()
+            defect = row["NG_NAME"].strip().casefold()
+            if (ref, code) not in self.routes:
+                self.routes[ref, code] = match_rules(self.rules, ref, code)
+            model = self.routes[ref, code].get(defect)
+            array, part = row["ARRAY"].strip(), row["PARTID"].strip()
+            stem = f"{array}@{part}"
+            window = row.get("WINDID", "")
+            if not model:
+                logging.info("[SMT] 跳过 %s 位号=%s 料号=%s 窗口=%s NG_NAME=%s，保留 AING",
+                             stem, ref, code, window, defect)
+                continue
+            if not _valid_id(array, part):
+                logging.warning("[SMT] 器件图片编号无效 %r", stem)
+                continue
+
+            key = (array, part, os.path.normcase(model))
+            cached = key in self.results
+            if cached:
+                self.reused += 1
+            else:
+                self.stage.set(f"读取图片 {self.folder.name}/{stem}")
+                path, image = _read_image(self.folder / "NGPartImage", stem)
+                if image is None:
+                    continue
+                try:
+                    ok, note = self._predict(model, path, image)
+                except Exception:
+                    logging.exception("[SMT] %s %s 推理失败，保留 AING", stem, model)
+                    ok, note = False, "exception"
+                self.results[key] = path, ok, note
+            path, ok, note = self.results[key]
+            row["FLAG"] = "AIOK" if ok else "AING"
+            self.stage.set(f"记录结果 {stem}")
+            result = "OK" if ok else "NG"
+            details = f"{model} {note} win={window} cached={int(cached)}"
+            logging.info("[SMT] 器件=%s 窗口=%s NG_NAME=%s 模型=%s 复用=%s 结果=%s %s",
+                         stem, window, defect, model, cached, row["FLAG"], note)
+            write_to_history("Unknown", row.get("JOBNAME", ""), row.get("ARRAY_BARCODE", ""),
+                             path.stem, defect, result, details)
+            copy_to_display_folder(path, row["FLAG"])
+            if self.collect == 1:
+                copy_image_with_suffix(path, self.history / result, defect, ref)
+
+
+def _board_files(folder):
+    with os.scandir(folder) as entries:
+        return sorted(Path(e.path) for e in entries if e.name.lower().endswith(".csv") and e.is_file())
+
+
+def _image_snapshot(directory):
+    try:
+        with os.scandir(directory) as entries:
+            return {Path(e.path): e.stat(follow_symlinks=False) for e in entries
+                    if e.is_file(follow_symlinks=False) and e.name.endswith(IMAGE_SUFFIXES)}
+    except FileNotFoundError:
+        return {}
+
+
+def _cleanup_archived(folder, images, stems):
+    # 只清理本批 CSV 对应且归档期间未被改写的图片。未归档的目录、XML 和无关文件保持原样。
+    if _board_files(folder):
+        return
+    for path, before in images.items():
+        stem = path.stem[:-3] if path.stem.lower().endswith("_ac") else path.stem
+        if stem not in stems:
+            continue
+        try:
+            now = path.stat()
+            if (before.st_size, before.st_mtime_ns) == (now.st_size, now.st_mtime_ns):
+                path.unlink()
+        except OSError as exc:
+            logging.warning("[SMT] 已归档图片清理失败 %s %s", path, exc)
+    for directory in (folder / "NGPartImage", folder):
+        try:
+            directory.rmdir()
+        except OSError:
+            pass  # 仅移除空目录。
+
+
+def _process_folder(folder, xml_root, models, settings, history, output, stage):
+    stage.set(f"查找CSV {folder.name}")
+    sources = _board_files(folder)
+    if not sources:
+        # 共享盘的 CSV 可能迟到。没有 CSV 不能作为删除图片的依据。
+        return False
+    for path in (history / "OK", history / "NG", output):
+        path.mkdir(parents=True, exist_ok=True)
+    stage.set(f"检查图片目录 {folder.name}")
+    images = _image_snapshot(folder / "NGPartImage")
+    stems = set()
+    stage.set(f"读取规则 {folder.name}")
+    board = _BoardReview(folder, xml_root, models, settings, history, stage)
+    for source in sources:
+        stage.set(f"读取CSV {source.name}")
+        original, header, rows = _read_csv(source)
+        logging.info("[SMT] 单板=%s CSV=%s 记录=%d", folder.name, source.name, len(rows))
+        for row in rows:
+            array, part = row["ARRAY"].strip(), row["PARTID"].strip()
+            if _valid_id(array, part):
+                stems.add(f"{array}@{part}")
+        board.review(rows)
+        stage.set(f"归档CSV {source.name}")
+        _archive_csv(source, original, header, rows, history, output)
+    logging.info("[SMT] 单板=%s 已归档 %d 份 CSV，器件模型组合=%d，复用=%d",
+                 folder.name, len(sources), len(board.results), board.reused)
+    stage.set(f"清理已归档目录 {folder.name}")
+    _cleanup_archived(folder, images, stems)
+    return True
+
+
+def _scan_folders(root):
+    folders = []
+    with os.scandir(root) as entries:
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    folders.append((entry.stat(follow_symlinks=False).st_mtime, Path(entry.path)))
             except FileNotFoundError:
                 continue
+    return sorted(folders)
 
-            # 1. 延迟等待，确保文件写入
-            if time.time() - folder_mtime < lag:
-                logging.info(
-                    f"文件夹 {current_folder_name} 刚创建，等待 {lag} 秒以确保写入完成..."
-                )
-                continue
 
-            # 2. 检查 CSV 文件是否存在
+def process_all_files(check, directory, xmlPath):
+    global disp
+    disp = 1
+    root, xml_root = Path(directory), Path(xmlPath)
+    history, output = root.parent / "history", root.parent / "AI"
+    stage = Stage("奔创SMT")
+    stop = threading.Event()
+    heartbeat = threading.Thread(target=log_heartbeat, args=(stop, (stage,), HEARTBEAT_SECONDS),
+                                 daemon=True, name="SMTHeartbeat")
+    heartbeat.start()
+    try:
+        stage.set("启动加载模型")
+        models = ReviewModels(RULES_PATH, yolo_obb_session, smt=True)
+        models.refresh(startup=True)
+        logging.info("[SMT] 输入=%s XML=%s 规则=%s 输出=%s", root, xml_root, RULES_PATH, output)
+        settings = read_threshold_from_config()
+        lag = settings[2]
+        retry_after = {}
+        while check:
             try:
-                csv_files = [
-                    f for f in os.listdir(checkPath) if f.endswith(".csv")
-                ]
-            except Exception as e:
-                logging.error(f"访问文件夹 {checkPath} 失败: {e}")
-                continue
-
-            if not csv_files:
-                if time.time() - folder_mtime > 300:
-                    logging.warning(
-                        f"文件夹 {current_folder_name} 超过5分钟仍无CSV文件，判定为空壳文件夹，执行清理。"
-                    )
-                    safe_rmtree(checkPath)
-                else:
-                    logging.warning(
-                        f"文件夹 {current_folder_name} 中尚未发现 CSV 文件，稍后重试..."
-                    )
-                continue
-
-            logging.info(f"开始处理复判文件夹: {current_folder_name}")
-
-            # 寻找对应的 XML 文件夹（使用 scandir 提升大量子目录时的扫描速度）
-            xml_subfolder_path = None
-            if os.path.exists(xmlPath):
-                try:
-                    level1_subfolders = [
-                        entry.name
-                        for entry in os.scandir(xmlPath)
-                        if entry.is_dir()
-                    ]
-                    if level1_subfolders:
-                        level1_subfolders.sort(reverse=True)
-                        for folder in level1_subfolders:
-                            candidate_path = os.path.join(
-                                xmlPath, folder, current_folder_name
-                            )
-                            if os.path.exists(candidate_path):
-                                xml_subfolder_path = candidate_path
-                                logging.info(
-                                    f"找到XML子文件夹: {xml_subfolder_path}"
-                                )
-                                break
-                except Exception as e:
-                    logging.error(f"扫描XML目录失败: {e}")
-
-                if xml_subfolder_path is None:
-                    logging.warning(
-                        f"在所有候选路径中都未找到XML子文件夹: {current_folder_name}"
-                    )
-
-            all_csv_processed_successfully = True
-
-            for filename in csv_files:
-                csvPath = os.path.join(checkPath, filename)
-
-                # 读取 CSV 的重试机制
-                df = None
-                max_csv_retries = 5
-                for attempt in range(max_csv_retries):
-                    try:
-                        with open(csvPath, "rb") as f:
-                            content_bytes = f.read()
-
-                        if not content_bytes or len(content_bytes.strip()) == 0:
-                            raise ValueError("CSV文件为空，可能正在写入中")
-
-                        try:
-                            decoded_content = content_bytes.decode("utf-8-sig")
-                        except UnicodeDecodeError:
-                            decoded_content = content_bytes.decode(
-                                "gbk", errors="ignore"
-                            )
-
-                        df = pd.read_csv(io.StringIO(decoded_content))
-                        logging.info(
-                            f"成功读取 CSV: {filename}，共 {len(df)} 行待复判"
-                        )
+                stage.set("扫描单板目录")
+                folders = _scan_folders(root)
+                now = time.monotonic()
+                retry_after = {p: state for p, state in retry_after.items() if state[1] > now}
+                for modified, folder in folders:
+                    if not check:
                         break
-                    except (
-                        PermissionError,
-                        pd.errors.EmptyDataError,
-                        ValueError,
-                    ) as e:
-                        logging.warning(
-                            f"读取CSV文件 {csvPath} 被占用或未写完 (尝试 {attempt + 1}/{max_csv_retries}): {e}"
-                        )
-                        time.sleep(1.0)
-                    except Exception as e:
-                        logging.error(
-                            f"读取CSV文件 {csvPath} 发生未知异常 (尝试 {attempt + 1}/{max_csv_retries}): {e}",
-                            exc_info=True,
-                        )
-                        time.sleep(1.0)
-
-                if df is None:
-                    logging.error(
-                        f"CSV文件 {csvPath} 多次读取失败，放弃本次处理，保留文件夹等待下次重试！"
-                    )
-                    all_csv_processed_successfully = False
-                    break
-
-                # 若缺陷数量超过 config 中的 max，直接全部写 AING，不触发模型判定
-                if max_ng > 0 and len(df) > max_ng:
-                    logging.warning(
-                        f"CSV {filename} 缺陷数量 {len(df)} 超过上限 max={max_ng}，跳过 AI 复判，全部写入 AING"
-                    )
-                    df["FLAG"] = "AING"
-                else:
-                    # 开始遍历 CSV 每一行
-                    for index, row in df.iterrows():
-                        program_name = row.get("JOBNAME", "")
-                        board_code = row.get("ARRAY_BARCODE", "")
-                        ngtype = str(row.get("NG_NAME", "")).strip().lower()
-                        file_name_part = f"{row.iloc[4]}@{row.iloc[5]}"
-
-                        suffix_list = [
-                            "_AC.jpg",
-                            ".jpg",
-                            "_ac.jpg",
-                            "_AC.JPG",
-                            ".JPG",
-                            "_AC.png",
-                            ".png",
-                        ]
-
-                        # 查找和读取图片的重试机制
-                        image_path = None
-                        img_for_dim = None
-                        for img_attempt in range(4):
-                            for suffix in suffix_list:
-                                temp_path = os.path.join(
-                                    imagePath, f"{file_name_part}{suffix}"
-                                )
-                                if os.path.exists(temp_path):
-                                    image_path = temp_path
-                                    break
-                            if image_path:
-                                img_for_dim = cv2.imread(image_path)
-                                if img_for_dim is not None:
-                                    break
-
-                            logging.warning(
-                                f"图片尚未就绪，等待写入中 ({img_attempt+1}/4): {file_name_part}"
-                            )
-                            time.sleep(0.5)
-
-                        if not image_path or img_for_dim is None:
-                            default_path = os.path.join(
-                                imagePath, f"{file_name_part}_AC.jpg"
-                            )
-                            logging.error(
-                                f"重试后仍无法找到或读取图片: {default_path}"
-                            )
-                            df.at[index, "FLAG"] = "AING"
-                            continue
-
-                        imgname = os.path.splitext(
-                            os.path.basename(image_path)
-                        )[0]
-                        h_img, w_img = img_for_dim.shape[:2]
-                        center_x, center_y = w_img / 2.0, h_img / 2.0
-
-                        # === 1. 处理 OCR / wrong 类型：OBB 角度融合复判 ===
-                        if ngtype == "ocr" or ngtype == "wrong":
-                            res = "NG"
-                            checkresult = "AING"
-                            detection_info = ""
-                            try:
-                                if xml_subfolder_path is not None:
-                                    xml_filename = (
-                                        os.path.splitext(
-                                            os.path.basename(image_path)
-                                        )[0]
-                                        + ".xml"
-                                    )
-                                    xml_path = os.path.join(
-                                        xml_subfolder_path, xml_filename
-                                    )
-                                    xml_angle = get_angle_from_xml(xml_path)
-                                    expected_angle = _map_cad_to_image_angle(
-                                        xml_angle
-                                    )
-                                    if expected_angle is not None:
-                                        is_ok, note = _check_obb_angle(
-                                            img_for_dim,
-                                            expected_angle,
-                                            conf_thres=okrange,
-                                            tol_deg=DEFAULT_ANGLE_TOL,
-                                        )
-                                        res = "OK" if is_ok else "NG"
-                                        checkresult = (
-                                            "AIOK" if is_ok else "AING"
-                                        )
-                                        detection_info = (
-                                            f"OBBAngle:{note};res={res}"
-                                        )
-                                        logging.info(
-                                            f"图片 {imgname} [OBBAngle]，{note}，复判结果: {res}"
-                                        )
-                                    else:
-                                        detection_info = f"OBBAngle:no_expected_angle(xml={xml_angle});res=NG"
-                                        logging.warning(
-                                            "未获取到有效XML角度，判定为NG"
-                                        )
-                                else:
-                                    detection_info = (
-                                        "OBBAngle:no_xml_subfolder;res=NG"
-                                    )
-                                    logging.warning(
-                                        "XML子文件夹路径为空，无法获取角度参考，判定为NG"
-                                    )
-                            except Exception as e:
-                                logging.error(
-                                    f"处理 ngtype '{ngtype}' 时发生异常: {e}",
-                                    exc_info=True,
-                                )
-                                res = "NG"
-                                checkresult = "AING"
-                                detection_info = "OBBAngle:exception;res=NG"
-
-                            write_to_history(
-                                "Unknown",
-                                program_name,
-                                board_code,
-                                imgname,
-                                ngtype,
-                                res,
-                                detection_info,
-                            )
-                            copy_to_display_folder(image_path, checkresult)
-                            if collect == 1:
-                                dest_folder = (
-                                    ngPath if checkresult == "AING" else okPath
-                                )
-                                refid = row.get("REFID", "")
-                                copy_image_with_suffix(
-                                    image_path, dest_folder, ngtype, refid
-                                )
-                            df.at[index, "FLAG"] = checkresult
-
-                        # === 2. 处理 foreign / foregin 类型：保留 feiliao.pt ===
-                        elif ngtype in ("foreign", "foregin"):
-                            checkresult = "AING"
-                            res = "NG"
-                            detection_info = ""
-                            try:
-                                results = modelForeign.predict(
-                                    img_for_dim, conf=okrange, verbose=False
-                                )
-                                ng_found = False
-                                for result in results:
-                                    boxes = result.boxes
-                                    if boxes is None:
-                                        continue
-                                    for box in boxes:
-                                        x1, y1, x2, y2 = map(int, box.xyxy[0])
-                                        class_id = int(box.cls[0].item())
-                                        contains_center = (
-                                            x1 <= center_x <= x2
-                                        ) and (y1 <= center_y <= y2)
-                                        if class_id != 2 and contains_center:
-                                            checkresult = "AING"
-                                            res = "NG"
-                                            ng_found = True
-                                            detection_info = f"Foreign:foreign_ng(cls={class_id});res=NG"
-                                            logging.info(
-                                                f"图片 {imgname}，检测到异物缺陷（class_id={class_id}），复判结果: NG"
-                                            )
-                                            break
-                                    if ng_found:
-                                        break
-                                if not ng_found:
-                                    checkresult = "AIOK"
-                                    res = "OK"
-                                    detection_info = "Foreign:foreign_ok;res=OK"
-                                    logging.info(
-                                        f"图片 {imgname}，未发现异物，复判结果: OK"
-                                    )
-                            except Exception as e:
-                                logging.error(
-                                    f"处理 ngtype 'foreign' (图片 {imgname}) 时发生异常: {e}",
-                                    exc_info=True,
-                                )
-                                checkresult = "AING"
-                                res = "NG"
-                                detection_info = "Foreign:exception;res=NG"
-
-                            write_to_history(
-                                "Unknown",
-                                program_name,
-                                board_code,
-                                imgname,
-                                ngtype,
-                                res,
-                                detection_info,
-                            )
-                            copy_to_display_folder(image_path, checkresult)
-                            if collect == 1:
-                                dest_folder = (
-                                    ngPath if checkresult == "AING" else okPath
-                                )
-                                refid = row.get("REFID", "")
-                                copy_image_with_suffix(
-                                    image_path, dest_folder, ngtype, refid
-                                )
-                            df.at[index, "FLAG"] = checkresult
-
-                        # === 3. 其余所有缺陷（含 shift 等）：默认走二分类 ===
-                        else:
-                            checkresult = "AING"
-                            res = "NG"
-                            detection_info = ""
-                            try:
-                                is_ok, note = _check_cls(img_for_dim, okrange)
-                                res = "OK" if is_ok else "NG"
-                                checkresult = "AIOK" if is_ok else "AING"
-                                detection_info = f"CLS:{note};res={res}"
-                                logging.info(
-                                    f"图片 {imgname} [ngtype={ngtype}, CLS]，{note}，复判结果: {res}"
-                                )
-                            except Exception as e:
-                                logging.error(
-                                    f"处理 ngtype '{ngtype}' (图片 {imgname}) 时发生异常: {e}",
-                                    exc_info=True,
-                                )
-                                checkresult = "AING"
-                                res = "NG"
-                                detection_info = "CLS:exception;res=NG"
-
-                            write_to_history(
-                                "Unknown",
-                                program_name,
-                                board_code,
-                                imgname,
-                                ngtype,
-                                res,
-                                detection_info,
-                            )
-                            copy_to_display_folder(image_path, checkresult)
-                            if collect == 1:
-                                dest_folder = (
-                                    ngPath if checkresult == "AING" else okPath
-                                )
-                                refid = row.get("REFID", "")
-                                copy_image_with_suffix(
-                                    image_path, dest_folder, ngtype, refid
-                                )
-                            df.at[index, "FLAG"] = checkresult
-
-                # 保存和归档 CSV 的重试机制
-                csv_save_success = False
-                for save_attempt in range(3):
+                    if time.time() - modified < lag:
+                        continue
+                    if folder in retry_after and retry_after[folder][0] == modified:
+                        continue
                     try:
-                        df.to_csv(csvPath, index=False, encoding="utf-8-sig")
-                        shutil.copy(csvPath, resPath)
-                        shutil.copy(csvPath, historyPath)
-                        os.remove(csvPath)
-                        logging.info(f"CSV 处理并归档完毕: {csvPath}")
-                        csv_save_success = True
-                        break
-                    except Exception as e:
-                        logging.warning(
-                            f"保存或移动CSV失败 (尝试 {save_attempt+1}/3): {e}"
-                        )
-                        time.sleep(1.0)
-
-                if not csv_save_success:
-                    logging.error(f"CSV 最终保存失败: {csvPath}")
-                    all_csv_processed_successfully = False
-            all_csv_processed_successfully = False
-            # ================= 判定完成，清理输入文件夹 =================
-            if all_csv_processed_successfully:
-                safe_rmtree(imagePath)
-                safe_rmtree(checkPath)
-
-                if xml_subfolder_path and os.path.isdir(xml_subfolder_path):
-                    safe_rmtree(xml_subfolder_path)
-
-                if xml_subfolder_path:
-                    try:
-                        level1_dir = os.path.dirname(xml_subfolder_path)
-                        if os.path.isdir(level1_dir) and not os.listdir(
-                            level1_dir
-                        ):
-                            os.rmdir(level1_dir)
-                            logging.info(
-                                f"已清理空的 XML 一级目录: {level1_dir}"
-                            )
+                        if not _process_folder(folder, xml_root, models, settings, history, output, stage):
+                            # 无 CSV 的旧目录低频复查，目录时间变化后立即恢复正常检查。
+                            delay = 10 if time.time() - modified > 300 else POLL_SECONDS
+                            retry_after[folder] = (modified, time.monotonic() + delay)
                     except Exception:
-                        pass
-            else:
-                logging.warning(
-                    f"文件夹 {current_folder_name} 存在未成功处理的CSV，本次保留文件夹，等待下一轮重试！"
-                )
-
-        # 主循环休眠
-        time.sleep(1)
+                        logging.exception("[SMT] 单板处理异常，保留输入等待重试 %s", folder)
+                        retry_after[folder] = (modified, time.monotonic() + 2)
+            except OSError:
+                logging.exception("[SMT] 共享目录不可访问 %s", root)
+            stage.set("空闲")
+            stop.wait(POLL_SECONDS)
+    finally:
+        stop.set()
+        heartbeat.join(timeout=1)

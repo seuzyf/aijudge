@@ -58,11 +58,12 @@ if not os.path.exists(ICON_FILE):
     exit(1)
 
 # 规则表必须在 EXE 旁边可编辑。
-rules_file = "benchuang_rules.xlsx"
+rules_files = ("benchuang_rules.xlsx", "benchuangV4.xlsx")
 if find_spec("openpyxl") is None:
     raise SystemExit("打包环境缺少 openpyxl，请先执行 python -m pip install openpyxl")
-if not os.path.isfile(rules_file):
-    raise SystemExit(f"未找到规则表 {rules_file}")
+for rules_file in rules_files:
+    if not os.path.isfile(rules_file):
+        raise SystemExit(f"未找到规则表 {rules_file}")
 
 # 构建 PyInstaller 参数
 cmd = [
@@ -97,7 +98,8 @@ try:
     # 定义输出路径
     output_dir = os.path.join("dist", APP_NAME)
     
-    shutil.copy2(rules_file, output_dir)
+    for rules_file in rules_files:
+        shutil.copy2(rules_file, output_dir)
 
     # 要复制的资源文件夹
     folders_to_copy = ["img", "model", "temp"]

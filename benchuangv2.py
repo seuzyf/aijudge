@@ -6,7 +6,6 @@ import time
 import shutil
 import logging
 import csv
-import io
 import re
 import getpass
 import socket
@@ -23,6 +22,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import numpy as np
 import onnxruntime as ort
+
+from benchuang_review import (
+    OBB_MODEL_NAME, ReviewModels, Stage as _Stage, check_cls as _check_cls,
+    log_heartbeat, match_rules as _match_rules,
+)
 
 os.environ['PADDLE_USE_MKLDNN'] = '0'
 
@@ -98,78 +102,6 @@ assert len(OBB_CLASS_NAMES) == 226, f"OBB 类别数应为 226，实际 {len(OBB_
 
 # 本地规则表独立于打包资源。每块板读取一次，同一块板始终使用同一套规则。
 RULES_PATH = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().with_name('benchuang_rules.xlsx')
-RULE_COLUMNS = ('RefID', 'PartCode', 'PackageName', 'Type', 'Model')
-OBB_MODEL_NAME = 'benchuang_obb.onnx'
-
-
-@lru_cache(maxsize=1)
-def _compile_rules(contents):
-    from openpyxl import load_workbook
-
-    workbook = load_workbook(io.BytesIO(contents), read_only=True, keep_links=False)
-    rules = []
-    try:
-        sheet = workbook['规则']
-        rows = sheet.iter_rows()
-        header = tuple(str(cell.value or '').strip() for cell in next(rows, ()))
-        if header[:5] != RULE_COLUMNS or any(header[5:]):
-            raise ValueError(f"规则表头应为 {RULE_COLUMNS}")
-        for line, cells in enumerate(rows, 2):
-            values = ['' if c.value is None else str(c.value).strip() for c in cells]
-            if not any(values):
-                continue
-            if any(c.data_type in ('f', 'e') for c in cells) or any(values[5:]):
-                raise ValueError(f"第 {line} 行仅允许前五列填写常量")
-            if not any(values[:3]):
-                raise ValueError(f"第 {line} 行至少填写一个器件字段")
-            patterns = []
-            for column, expression in zip(RULE_COLUMNS, values[:3]):
-                try:
-                    patterns.append(re.compile(expression, re.IGNORECASE) if expression else None)
-                except re.error as exc:
-                    raise ValueError(f"第 {line} 行 {column} 正则表达式错误，{exc}") from exc
-
-            type_text, model = values[3:5]
-            types = set()
-            if type_text:
-                for token in re.split(r'[,，、;；\\/|]', type_text):
-                    match = re.fullmatch(r'(?:type\s*)?([0-9]+)', token.strip(), re.IGNORECASE)
-                    if not match:
-                        raise ValueError(f"第 {line} 行 Type 无效，{token!r}")
-                    types.add(str(int(match.group(1))))
-                if model and not re.fullmatch(r'[^\\/:*?"<>|\x00-\x1f]+\.onnx', model, re.IGNORECASE):
-                    raise ValueError(f"第 {line} 行 Model 需填写完整 .onnx 文件名，不能带路径，收到 {model!r}")
-                if model.casefold() == OBB_MODEL_NAME:
-                    model = OBB_MODEL_NAME
-            # Type 为空时忽略 Model，包括残留的旧文件名。
-            rules.append((line, patterns, types, (model or None) if types else None))
-    finally:
-        workbook.close()
-    logging.info("[复判规则] 已加载 %s，共 %d 条", RULES_PATH, len(rules))
-    return rules
-
-
-def _match_rules(rules, ref_id, part_code, package_name):
-    fields = (ref_id, part_code, package_name)
-    models = {}
-    blocked = set()
-    for line, patterns, types, model in rules:
-        if not all(pattern is None or (value and pattern.search(value))
-                   for pattern, value in zip(patterns, fields)):
-            continue
-        if not types:  # Type 留空，无论 Model 是否填写均禁判整颗器件。
-            logging.info("[复判规则] 第 %d 行禁判整颗器件 %s", line, fields)
-            return {}
-        if model is None:  # Model 留空，只禁判指定 Type，优先于任意位置的放行规则。
-            logging.info("[复判规则] 第 %d 行禁判器件 %s 的 Type %s", line, fields, ','.join(sorted(types)))
-            blocked.update(types)
-        else:
-            for algo_type in types:
-                models.setdefault(algo_type, model)
-    return {key: model for key, model in models.items() if key not in blocked}
-
-
-CLS_IMG_SIZE      = 224    # 二分类输入尺寸
 DEFAULT_ANGLE_TOL = 20.0   # 角度判定默认容差（度）
 
 # CAD/XML 角度 → 图像四方向（0/90/180/270）
@@ -200,62 +132,6 @@ try:
 except Exception as e:
     logging.error(f"OBB模型加载失败: {e}")
     print(f"OBB模型加载提示: {e}")
-
-
-class _ReviewModels:
-    """仅缓存规则表中的 _cls 和 _cls_类别 二分类模型。"""
-
-    def __init__(self):
-        self.cache = {}
-
-    @staticmethod
-    def _load(path):
-        if not re.search(r'_cls(?:_.+)?\.onnx$', path.name, re.IGNORECASE):
-            logging.error("[复判模型] 不支持的二分类文件名 %s，相关窗口保留 NG", path)
-            return None
-        try:
-            session = ort.InferenceSession(str(path), providers=providers)
-            outputs = session.get_outputs()
-            logits = next((o for o in outputs if o.name == 'logits_defect'), outputs[0])
-            shape = logits.shape or []
-            if len(shape) != 2 or (isinstance(shape[1], int) and shape[1] != 2):
-                raise ValueError(f"二分类输出形状错误 {shape}")
-            logging.info("[复判模型] 已加载二分类模型 %s", path)
-            return session
-        except Exception as exc:
-            logging.error("[复判模型] 加载失败 %s，相关窗口保留 NG，%s", path, exc)
-            return None
-
-    def refresh(self, startup=False):
-        try:
-            rules = _compile_rules(RULES_PATH.read_bytes())
-        except Exception as exc:
-            logging.error("[复判规则] 无法读取 %s，保留设备结果，%s", RULES_PATH, exc)
-            return None, {}
-
-        names = dict.fromkeys(name for _, _, types, name in rules
-                              if types and name and name != OBB_MODEL_NAME)
-        sessions = {}
-        current = {}
-        for name in names:
-            path = RULES_PATH.parent / 'model' / name
-            if path not in current:
-                try:
-                    stat = path.stat()
-                    signature = (stat.st_mtime_ns, stat.st_size)
-                except OSError:
-                    signature = None
-                cached = self.cache.get(path)
-                if cached is None or cached[0] != signature:
-                    cached = (signature, self._load(path))
-                current[path] = cached
-            sessions[name] = current[path][1]
-        self.cache = current
-        if startup:
-            loaded = sum(entry is not None for _, entry in current.values())
-            logging.info("[启动] 二分类模型已加载 %d/%d，固定 OBB %s", loaded, len(current),
-                         "已加载" if yolo_obb_session is not None else "未加载")
-        return rules, sessions
 
 
 DISPLAY_FOLDER = "display"
@@ -1351,37 +1227,6 @@ def _check_obb_angle(img_bgr, expected_img_angle, conf_thres, tol_deg):
     return False, f"angle_ng(det={fused:.1f},exp={expected_img_angle},diff={diff:.1f},tol={tol_deg:.0f},branch={dir_branch},{info})"
 
 
-def _check_cls(img_bgr, threshold, cls_session):
-    """使用表格指定的模型，沿用原二分类预处理和 OK 概率阈值。"""
-    if cls_session is None:
-        return False, "cls_model_not_loaded"
-    if img_bgr is None:
-        return False, "cls_no_image"
-    try:
-        resized = cv2.resize(img_bgr, (CLS_IMG_SIZE, CLS_IMG_SIZE))
-        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-        x = rgb.astype(np.float32) / 255.0
-        x = (x - np.array([0.485, 0.456, 0.406], dtype=np.float32)) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
-        x = np.transpose(x, (2, 0, 1))
-        x = np.expand_dims(x, 0).astype(np.float32)
-
-        out_names = [o.name for o in cls_session.get_outputs()]
-        out_vals = cls_session.run(None, {cls_session.get_inputs()[0].name: x})
-        logits = out_vals[out_names.index('logits_defect')] if 'logits_defect' in out_names else out_vals[0]
-
-        if logits.shape != (1, 2):
-            return False, f"cls_bad_shape{logits.shape}"
-        e = np.exp(logits - logits.max(axis=1, keepdims=True))
-        probs = e / e.sum(axis=1, keepdims=True)
-        ok_prob = float(probs[0, 1])
-        if ok_prob >= float(threshold):
-            return True, f"cls_ok(p={ok_prob:.4f})"
-        return False, f"cls_ng(p={ok_prob:.4f},th={threshold:.2f})"
-    except Exception as e:
-        logging.error(f"CLS 推理异常: {e}", exc_info=True)
-        return False, "cls_exception"
-
-
 def _load_part_image(folder_path, parent_id, part_id, ref_id):
     # ---- 定位裁剪图 ----
     candidate_images = []
@@ -1455,7 +1300,7 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
         logging.error(f"XML 文件解析失败 {xml_path}: {e}")
         return False
 
-    rules, sessions = (review_models or _ReviewModels()).refresh()
+    rules, sessions = (review_models or ReviewModels(RULES_PATH, yolo_obb_session)).refresh()
     if rules is None:
         return False
 
@@ -2306,25 +2151,6 @@ def _move_orphan_board(src_dir, dst_dir, src_base):
 
 POLL_SECONDS = 0.5
 HEARTBEAT_SECONDS = 10
-SLOW_SECONDS = 5
-
-
-class _Stage:
-    """每个执行线程独占一个阶段记录。心跳线程只读取内存。"""
-    def __init__(self, name):
-        self.name = name
-        self.current = ('空闲', time.monotonic())
-
-    def set(self, label):
-        previous, started = self.current
-        now = time.monotonic()
-        self.current = (label, now)
-        if previous != '空闲' and now - started >= SLOW_SECONDS:
-            logging.warning("[耗时] %s %s %.3fs", self.name, previous, now - started)
-
-    def describe(self):
-        label, started = self.current
-        return f"{self.name}={label}({time.monotonic() - started:.1f}s)"
 
 
 class _Monitor:
@@ -2357,19 +2183,7 @@ class _Monitor:
             thread.join(timeout=1)
 
     def _heartbeat(self):
-        stages = (self.reader, self.worker, self.scanner)
-        next_heartbeat = time.monotonic() + HEARTBEAT_SECONDS
-        warned = {}
-        while not self.stop.wait(min(1, HEARTBEAT_SECONDS)):
-            now = time.monotonic()
-            for stage in stages:
-                label, started = stage.current
-                if label != '空闲' and now - started >= SLOW_SECONDS and warned.get(stage) != started:
-                    logging.warning("[慢操作] %s %s 已持续%.1fs", stage.name, label, now - started)
-                    warned[stage] = started
-            if now >= next_heartbeat:
-                logging.info("[心跳] %s", ' '.join(stage.describe() for stage in stages))
-                next_heartbeat = now + HEARTBEAT_SECONDS
+        log_heartbeat(self.stop, (self.reader, self.worker, self.scanner), HEARTBEAT_SECONDS)
 
     def next_records(self, immediate=False):
         # 仅接收请求发出后开始读取的快照，避免搬运期间排队的旧记录。
@@ -2570,7 +2384,7 @@ def process_all_files(check, directory, resPath):
     if os.path.normcase(os.path.abspath(buffer_src)) == os.path.normcase(os.path.abspath(buffer_dst)):
         raise ValueError("NGBuffer 源和目标不能相同")
     logging.info("[诊断] 网络路径=%s，NGBuffer轮询间隔=%.1fs", _is_network_path(directory), POLL_SECONDS)
-    review_models = _ReviewModels()
+    review_models = ReviewModels(RULES_PATH, yolo_obb_session)
     review_models.refresh(startup=True)
     with _Monitor(buffer_src, os.path.join(directory, 'Image')) as monitor:
         monitor.worker.set('初始化历史目录及非板文件')
