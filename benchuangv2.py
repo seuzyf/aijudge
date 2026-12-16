@@ -99,6 +99,7 @@ assert len(OBB_CLASS_NAMES) == 226, f"OBB 类别数应为 226，实际 {len(OBB_
 # 本地规则表独立于打包资源。每块板读取一次，同一块板始终使用同一套规则。
 RULES_PATH = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().with_name('benchuang_rules.xlsx')
 RULE_COLUMNS = ('RefID', 'PartCode', 'PackageName', 'Type', 'Model')
+OBB_MODEL_NAME = 'benchuang_obb.onnx'
 
 
 @lru_cache(maxsize=1)
@@ -138,6 +139,8 @@ def _compile_rules(contents):
                     types.add(str(int(match.group(1))))
                 if model and not re.fullmatch(r'[^\\/:*?"<>|\x00-\x1f]+\.onnx', model, re.IGNORECASE):
                     raise ValueError(f"第 {line} 行 Model 需填写完整 .onnx 文件名，不能带路径，收到 {model!r}")
+                if model.casefold() == OBB_MODEL_NAME:
+                    model = OBB_MODEL_NAME
             # Type 为空时忽略 Model，包括残留的旧文件名。
             rules.append((line, patterns, types, (model or None) if types else None))
     finally:
@@ -180,35 +183,45 @@ CAD_TO_IMAGE_ANGLE = {
     210.0: 90, -330.0: 90,
 }
 
-# ================= 复判进程内的模型管理 =================
-def _model_method(session):
-    """根据现有 ONNX 输出格式选择推理流程，文件名不决定器件类别。"""
-    outputs = session.get_outputs()
-    logits = next((o for o in outputs if o.name == 'logits_defect'), outputs[0])
-    shape = logits.shape or []
-    if len(shape) == 2 and (shape[1] == 2 or (not isinstance(shape[1], int) and shape[0] != 5 + len(OBB_CLASS_NAMES))):
-        return 'CLS'
-    shape = outputs[0].shape or []
-    # OBB 支持 [1, 231, N]、[1, N, 231] 以及去除批次维的输出。
-    if len(shape) in (2, 3) and (5 + len(OBB_CLASS_NAMES) in shape[-2:]
-                                or any(not isinstance(n, int) for n in shape[-2:])):
-        return 'OBBAngle'
-    raise ValueError(f"不支持的 ONNX 输出形状 {[o.shape for o in outputs]}")
+logging.basicConfig(
+    filename='check.log',
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    force=True,
+)
+
+# 固定 OBB 沿用原版的独立会话，不参与规则表的分类模型加载、校验或热更新。
+yolo_obb_session = None
+providers = ['CPUExecutionProvider']
+
+try:
+    yolo_obb_session = ort.InferenceSession("./model/benchuang_obb.onnx", providers=providers)
+    logging.info("载入模型：奔创OBB检测模型 (ONNX) 成功")
+except Exception as e:
+    logging.error(f"OBB模型加载失败: {e}")
+    print(f"OBB模型加载提示: {e}")
 
 
 class _ReviewModels:
-    """每次启动复判创建一次。每块板开始时更新规则并复用未改变的模型。"""
+    """仅缓存规则表中的 _cls 和 _cls_类别 二分类模型。"""
 
     def __init__(self):
         self.cache = {}
 
     @staticmethod
     def _load(path):
+        if not re.search(r'_cls(?:_.+)?\.onnx$', path.name, re.IGNORECASE):
+            logging.error("[复判模型] 不支持的二分类文件名 %s，相关窗口保留 NG", path)
+            return None
         try:
-            session = ort.InferenceSession(str(path), providers=['CPUExecutionProvider'])
-            method = _model_method(session)
-            logging.info("[复判模型] 已加载 %s，判定方式 %s", path, method)
-            return method, session
+            session = ort.InferenceSession(str(path), providers=providers)
+            outputs = session.get_outputs()
+            logits = next((o for o in outputs if o.name == 'logits_defect'), outputs[0])
+            shape = logits.shape or []
+            if len(shape) != 2 or (isinstance(shape[1], int) and shape[1] != 2):
+                raise ValueError(f"二分类输出形状错误 {shape}")
+            logging.info("[复判模型] 已加载二分类模型 %s", path)
+            return session
         except Exception as exc:
             logging.error("[复判模型] 加载失败 %s，相关窗口保留 NG，%s", path, exc)
             return None
@@ -220,7 +233,8 @@ class _ReviewModels:
             logging.error("[复判规则] 无法读取 %s，保留设备结果，%s", RULES_PATH, exc)
             return None, {}
 
-        names = dict.fromkeys(name for _, _, types, name in rules if types and name)
+        names = dict.fromkeys(name for _, _, types, name in rules
+                              if types and name and name != OBB_MODEL_NAME)
         sessions = {}
         current = {}
         for name in names:
@@ -239,16 +253,10 @@ class _ReviewModels:
         self.cache = current
         if startup:
             loaded = sum(entry is not None for _, entry in current.values())
-            logging.info("[启动] 复判模型已加载 %d/%d", loaded, len(current))
+            logging.info("[启动] 二分类模型已加载 %d/%d，固定 OBB %s", loaded, len(current),
+                         "已加载" if yolo_obb_session is not None else "未加载")
         return rules, sessions
 
-
-logging.basicConfig(
-    filename='check.log',
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    force=True,
-)
 
 DISPLAY_FOLDER = "display"
 os.makedirs(DISPLAY_FOLDER, exist_ok=True)
@@ -349,20 +357,6 @@ class FS:
             return False
 
     @staticmethod
-    def copytree(src, dst, dirs_exist_ok=False):
-        info = FileOpLogger.stat_info(src)
-        try:
-            if dirs_exist_ok:
-                shutil.copytree(src, dst, dirs_exist_ok=True)
-            else:
-                shutil.copytree(src, dst)
-            FileOpLogger.log("复制目录", src=src, dst=dst, extra=info)
-            return True
-        except Exception as e:
-            FileOpLogger.log("复制目录失败", src=src, dst=dst, result=str(e), extra=info, level=logging.WARNING)
-            return False
-
-    @staticmethod
     def rmtree(path, ignore_errors=False):
         if not os.path.exists(path):
             return True
@@ -380,29 +374,6 @@ class FS:
             return ignore_errors
 
     @staticmethod
-    def remove(path):
-        try:
-            info = FileOpLogger.stat_info(path)
-            os.remove(path)
-            FileOpLogger.log("删除文件", src=path, extra=info)
-            return True
-        except FileNotFoundError:
-            return False
-        except Exception as e:
-            FileOpLogger.log("删除文件失败", src=path, result=str(e), level=logging.WARNING)
-            return False
-
-    @staticmethod
-    def rmdir(path):
-        try:
-            os.rmdir(path)
-            FileOpLogger.log("删除空目录", src=path)
-            return True
-        except Exception as e:
-            FileOpLogger.log("删除空目录失败", src=path, result=str(e), level=logging.WARNING)
-            return False
-
-    @staticmethod
     def replace(src, dst):
         try:
             os.replace(src, dst)
@@ -410,16 +381,6 @@ class FS:
             return True
         except Exception as e:
             FileOpLogger.log("原子替换失败", src=src, dst=dst, result=str(e), level=logging.WARNING)
-            return False
-
-    @staticmethod
-    def move(src, dst):
-        try:
-            shutil.move(src, dst)
-            FileOpLogger.log("移动", src=src, dst=dst)
-            return True
-        except Exception as e:
-            FileOpLogger.log("移动失败", src=src, dst=dst, result=str(e), level=logging.WARNING)
             return False
 
     @staticmethod
@@ -476,7 +437,6 @@ def read_threshold_from_config(config_path='config.txt', directory='.'):
         if current_mtime == _last_config_mtime:
             return _cached_config
 
-        lines = []
         encoding_used = 'utf-8-sig'
         try:
             with open(config_path, 'r', encoding='utf-8-sig') as f:
@@ -569,7 +529,7 @@ def get_folder_signature(dir_path):
     return total_files, total_size, latest_mtime
 
 
-def wait_for_io_completion(dir_path, base_lag):
+def wait_io_for_path(dir_path, base_lag):
     sample_interval = max(0.2, float(base_lag))
     max_rounds = 3
     prev_sig = get_folder_signature(dir_path)
@@ -581,11 +541,6 @@ def wait_for_io_completion(dir_path, base_lag):
             return
         prev_sig = curr_sig
     logging.warning(f"[IO稳定] 目录持续更新超过 {max_rounds * sample_interval:.1f}s，为避免长期阻塞仍继续处理: {dir_path}")
-
-
-def wait_io_for_path(dir_path, base_lag):
-    # 映射盘与 UNC 同样按两次目录快照判断稳定性。
-    wait_for_io_completion(dir_path, base_lag)
 
 
 # ================= OK 板持久化 =================
@@ -1270,7 +1225,7 @@ def _extract_xml_angle(part_node):
     return None
 
 
-def _letterbox_predict_obb(img_bgr, conf_thres, yolo_obb_session):
+def _letterbox_predict_obb(img_bgr, conf_thres):
     """OBB 推理；conf_thres 由外部传入（config okRange）"""
     if yolo_obb_session is None:
         return None, "obb_model_not_loaded"
@@ -1366,9 +1321,9 @@ def _fuse_obb_angle(xywhr, cls_id):
     return final_angle % 360.0, int(dir_deg) % 360
 
 
-def _check_obb_existence(img_bgr, conf_thres, session):
+def _check_obb_existence(img_bgr, conf_thres):
     """Type 1/2/9：检测框存在 + FOV中心点(图像中心)在框内 + conf>=阈值"""
-    det, info = _letterbox_predict_obb(img_bgr, conf_thres, session)
+    det, info = _letterbox_predict_obb(img_bgr, conf_thres)
     if det is None:
         return False, f"no_det({info})"
     h_img, w_img = img_bgr.shape[:2]
@@ -1382,9 +1337,9 @@ def _check_obb_existence(img_bgr, conf_thres, session):
     return True, f"exist_ok({info})"
 
 
-def _check_obb_angle(img_bgr, expected_img_angle, conf_thres, tol_deg, session):
-    """Type 6：OBB 融合角与期望角差 <= tol_deg 且 conf>=阈值"""
-    det, info = _letterbox_predict_obb(img_bgr, conf_thres, session)
+def _check_obb_angle(img_bgr, expected_img_angle, conf_thres, tol_deg):
+    """Type 3/6：OBB 融合角与期望角差 <= tol_deg 且 conf>=阈值"""
+    det, info = _letterbox_predict_obb(img_bgr, conf_thres)
     if det is None:
         return False, f"no_det({info})"
     fused, dir_branch = _fuse_obb_angle(det['xywhr'], det['cls_id'])
@@ -1712,7 +1667,8 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
                     raw_type = get_text_ignore_case(algo_node, ['Type', 'TYPE', 'type'])
                     algo_type = re.sub(r'^type\s*', '', raw_type.strip().lower())
                     model = models.get(algo_type)
-                    if not sessions.get(model) or (algo_type == '0' and not is_mount):
+                    session = yolo_obb_session if model == OBB_MODEL_NAME else sessions.get(model)
+                    if session is None or (algo_type == '0' and not is_mount):
                         logging.info("[复判规则] 跳过器件=%s@%s 位号=%s 封装=%s 窗口=%s Type=%s Mount=%s",
                                      parent_id, part_id, ref_id, package_name, win_id, raw_type, is_mount)
                         routes.clear()
@@ -1730,7 +1686,7 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
                 total_win_checked += 1
                 part_checked = True
                 for algo_type, model in routes.items():
-                    method, session = sessions[model]
+                    method = 'OBBAngle' if model == OBB_MODEL_NAME else 'CLS'
                     part_algo_log = f"Type{algo_type}{method}"
                     if method == 'OBBAngle':
                         expected = _resolve_expected_angle(xml_angle, part_id, win_id, resultdata_window_params)
@@ -1741,9 +1697,12 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
                             tol = _resolve_angle_tolerance(part_id, win_id, resultdata_window_params)
                             is_ok, note = _check_obb_angle(img_for_dim, expected,
                                                            conf_thres=float(okrange),
-                                                           tol_deg=tol, session=session)
+                                                           tol_deg=tol)
+                            if 'obb_bad_shape' in note:
+                                logging.warning("[OBB] 器件=%s@%s 窗口=%s 原版输出格式不匹配，%s",
+                                                parent_id, part_id, win_id, note)
                     else:
-                        is_ok, note = _check_cls(img_for_dim, threshold=float(okrange), cls_session=session)
+                        is_ok, note = _check_cls(img_for_dim, threshold=float(okrange), cls_session=sessions[model])
 
                     part_detection_details.append(
                         f"{model}:T{algo_type}{method}[win{win_id}]:{note};res={'OK' if is_ok else 'NG'}")
@@ -1947,7 +1906,7 @@ def safe_copytree_with_retry(src_dir, dst_dir, max_retries=3, retry_delay=0.2):
     FS.makedirs(dst_dir)
     failed = 0
     copied = 0
-    for root, dirs, files in os.walk(src_dir):
+    for root, _, files in os.walk(src_dir):
         rel_path = os.path.relpath(root, src_dir)
         target_dir = os.path.join(dst_dir, rel_path) if rel_path != '.' else dst_dir
         FS.makedirs(target_dir)
@@ -1961,33 +1920,6 @@ def safe_copytree_with_retry(src_dir, dst_dir, max_retries=3, retry_delay=0.2):
     FileOpLogger.log("目录复制汇总", src=src_dir, dst=dst_dir,
                      extra=f"复制={copied}, 失败={failed}")
     return failed == 0
-
-
-def safe_copytree_with_verify(src_dir, dst_dir, max_retries=3, retry_delay=0.2):
-    FS.makedirs(dst_dir)
-    failed_files = []
-    skipped = 0
-    copied = 0
-    for root, _, files in os.walk(src_dir):
-        rel_path = os.path.relpath(root, src_dir)
-        target_dir = os.path.join(dst_dir, rel_path) if rel_path != '.' else dst_dir
-        FS.makedirs(target_dir)
-        for file in files:
-            src_file = os.path.join(root, file)
-            dst_file = os.path.join(target_dir, file)
-            try:
-                if os.path.exists(dst_file) and os.path.getsize(src_file) == os.path.getsize(dst_file):
-                    skipped += 1
-                    continue
-            except Exception:
-                pass
-            if safe_copy_file(src_file, dst_file, max_retries, retry_delay):
-                copied += 1
-            else:
-                failed_files.append(file if rel_path == '.' else f"{rel_path}/{file}")
-    FileOpLogger.log("目录复制汇总(verify)", src=src_dir, dst=dst_dir,
-                     extra=f"复制={copied}, 跳过={skipped}, 失败={len(failed_files)}")
-    return (len(failed_files) == 0, failed_files)
 
 
 def safe_copytree_with_normalize(src_dir, dst_dir, max_retries=3, retry_delay=0.2):
@@ -2115,18 +2047,15 @@ def sync_and_move_board_packages(root_dir, src_base, dst_base, is_now_all_ok=Fal
                     FileOpLogger.log("维修站有标记但内容需更新", src=src_path, dst=target_dir,
                                      extra=f"差异{len(missing)}项, 示例={missing[:3]}", level=logging.WARNING)
 
-        sig_before = _folder_sig(src_path) if os.path.isdir(src_path) else None
-
-        copy_ok = True
-        copy_missing = []
+        # 仅 Image 需要在清源前比较目录签名，避免额外遍历共享盘上的协同数据。
+        sig_before = _folder_sig(src_path) if is_image_path and os.path.isdir(src_path) else None
         try:
             FS.makedirs(os.path.dirname(target_dir))
             if os.path.isdir(src_path):
                 copy_ok, copy_missing = safe_copytree_with_normalize(src_path, target_dir)
             else:
                 copy_ok = safe_copy_file(src_path, target_dir)
-                if not copy_ok:
-                    copy_missing = [os.path.basename(src_path)]
+                copy_missing = [] if copy_ok else [os.path.basename(src_path)]
 
             if is_now_all_ok and is_image_path:
                 ng_xml_path = os.path.join(target_dir, "Total result NG.xml")
@@ -2146,7 +2075,7 @@ def sync_and_move_board_packages(root_dir, src_base, dst_base, is_now_all_ok=Fal
                                  level=logging.WARNING)
                 return False
 
-            if is_image_path and sig_before is not None:
+            if sig_before is not None:
                 sig_after = _folder_sig(src_path)
                 if sig_after != sig_before:
                     FileOpLogger.log("Race防护：源目录复制期间被修改，本轮不清理",
@@ -2727,6 +2656,18 @@ def _run_monitor(check, monitor, directory, resPath, okPath, ngPath, buffer_src,
             time.sleep(3)
 
 
+def _cleanup_temp_insp_result(directory, image_dir, src_image_base):
+    """单板搬运成功后清理对应的协同目录。"""
+    temp_root = os.path.join(directory, 'TempInspResult')
+    temp_dir = os.path.join(temp_root, os.path.relpath(image_dir, src_image_base))
+    if os.path.exists(temp_dir):
+        try:
+            FS.rmtree(temp_dir, ignore_errors=True)
+            remove_empty_dirs(temp_dir, temp_root)
+        except Exception as e:
+            logging.warning(f"清理 TempInspResult 失败: {e}")
+
+
 def _process_records(records, records_to_append, pending_ok_files, ng_skip_until,
                      monitor, directory, resPath, okPath, ngPath, config, review_models):
     okrange, collect, lag, debug, shopfloor_dir, max_ng_windows = config
@@ -2748,13 +2689,9 @@ def _process_records(records, records_to_append, pending_ok_files, ng_skip_until
                     records_to_append.append((rec, True))
                     continue
 
-                if timestamp in pending_ok_files:
-                    p = pending_ok_files[timestamp]
-                    if time.time() - p['last_attempt'] < 30:
-                        continue
-                    pending_ok_files[timestamp] = {'retry_count': p.get('retry_count', 0), 'last_attempt': 0}
-                else:
-                    pending_ok_files[timestamp] = {'retry_count': 0, 'last_attempt': 0}
+                pending = pending_ok_files.setdefault(timestamp, {'retry_count': 0, 'last_attempt': 0})
+                if pending['last_attempt'] and time.time() - pending['last_attempt'] < 30:
+                    continue
 
                 src_image_base = os.path.join(directory, 'Image')
                 dst_image_base = os.path.join(resPath, 'Image')
@@ -2766,17 +2703,16 @@ def _process_records(records, records_to_append, pending_ok_files, ng_skip_until
                         image_dir_in_dst = True
 
                 if not image_dir:
-                    pending_ok_files[timestamp]['retry_count'] += 1
-                    pending_ok_files[timestamp]['last_attempt'] = time.time()
-                    if pending_ok_files[timestamp]['retry_count'] >= 5:
+                    pending['retry_count'] += 1
+                    pending['last_attempt'] = time.time()
+                    if pending['retry_count'] >= 5:
                         records_to_append.append((rec, True))
                         del pending_ok_files[timestamp]
                     continue
 
                 if image_dir_in_dst:
                     records_to_append.append((rec, True))
-                    if timestamp in pending_ok_files:
-                        del pending_ok_files[timestamp]
+                    del pending_ok_files[timestamp]
                     continue
 
                 waited = 0
@@ -2791,23 +2727,15 @@ def _process_records(records, records_to_append, pending_ok_files, ng_skip_until
                                                         is_now_all_ok=False, delete_source=True)
                 if not _cleaned:
                     logging.warning("[OK批量] 搬运未完成，保留记录 %s", timestamp)
-                    pending_ok_files[timestamp]['last_attempt'] = time.time()
+                    pending['last_attempt'] = time.time()
                     continue
-                rel_path = os.path.relpath(image_dir, src_image_base)
-                temp_insp_dir = os.path.join(directory, 'TempInspResult', rel_path)
-                if os.path.exists(temp_insp_dir):
-                    try:
-                        FS.rmtree(temp_insp_dir, ignore_errors=True)
-                        remove_empty_dirs(temp_insp_dir, os.path.join(directory, 'TempInspResult'))
-                    except Exception as e:
-                        logging.warning(f"清理 TempInspResult 失败: {e}")
+                _cleanup_temp_insp_result(directory, image_dir, src_image_base)
                 sync_resultdata_for_board(timestamp, directory, resPath)
 
                 records_to_append.append((rec, True))
                 _mark_ok_board_handled(timestamp)
 
-                if timestamp in pending_ok_files:
-                    del pending_ok_files[timestamp]
+                del pending_ok_files[timestamp]
 
     if ng_records:
         now_ts_check = time.time()
@@ -2839,7 +2767,7 @@ def _process_records(records, records_to_append, pending_ok_files, ng_skip_until
                 image_dir_in_dst = False
                 src_image_base = os.path.join(directory, 'Image')
                 dst_image_base = os.path.join(resPath, 'Image')
-                for retry in range(3):
+                for _ in range(3):
                     image_dir = find_timestamp_dir(src_image_base, timestamp)
                     if not image_dir:
                         image_dir = find_timestamp_dir(dst_image_base, timestamp)
@@ -2899,14 +2827,7 @@ def _process_records(records, records_to_append, pending_ok_files, ng_skip_until
                         logging.warning("[NG批量] 搬运未完成，保留记录 %s", timestamp)
                         ng_skip_until[timestamp] = time.time() + 5
                         continue
-                    rel_path = os.path.relpath(image_dir, src_image_base)
-                    temp_insp_dir = os.path.join(directory, 'TempInspResult', rel_path)
-                    if os.path.exists(temp_insp_dir):
-                        try:
-                            FS.rmtree(temp_insp_dir, ignore_errors=True)
-                            remove_empty_dirs(temp_insp_dir, os.path.join(directory, 'TempInspResult'))
-                        except Exception as e:
-                            logging.warning(f"清理 TempInspResult 失败: {e}")
+                    _cleanup_temp_insp_result(directory, image_dir, src_image_base)
 
                 records_to_append.append((rec, is_now_all_ok))
 
