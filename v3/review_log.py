@@ -1,0 +1,128 @@
+"""单个写盘端，子进程通过独立管道提交日志。"""
+from collections import deque
+import logging
+from logging.handlers import RotatingFileHandler
+import multiprocessing
+from pathlib import Path
+import threading
+
+from utils import get_device_module
+import review_preview
+
+LOG_LIMIT = 1024 * 1024
+BACKUPS = 5
+VISIBLE_LINES = 300
+FORMAT = '%(asctime)s - %(levelname)s - %(message)s'
+
+
+class _GBKFormatter(logging.Formatter):
+    def format(self, record):
+        return super().format(record).encode('gbk', 'replace').decode('gbk')
+
+
+class ScreenLog(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.setFormatter(logging.Formatter(FORMAT))
+        self.lines = deque(maxlen=VISIBLE_LINES)
+        self.error = None
+
+    def emit(self, record):
+        text = self.format(record)
+        if record.levelno >= logging.ERROR:
+            self.error = text
+        self.lines.append(text)
+
+    def pop_error(self):
+        with self.lock:
+            error, self.error = self.error, None
+            return error
+
+    def drain(self):
+        with self.lock:
+            lines, self.lines = self.lines, deque(maxlen=VISIBLE_LINES)
+        return lines, self.pop_error()
+
+
+def configure(path='check.log'):
+    screen = ScreenLog()
+    # 仅回看最后 64 KiB；不再因历史 ERROR 触发弹窗。
+    try:
+        with Path(path).open('rb') as f:
+            start = max(0, f.seek(0, 2) - 65536)
+            f.seek(start)
+            if start:
+                f.readline(65536)
+            screen.lines.extend(f.read(65536).decode('gbk', 'replace').splitlines())
+    except FileNotFoundError:
+        pass
+    disk = RotatingFileHandler(path, maxBytes=LOG_LIMIT, backupCount=BACKUPS, encoding='gbk')
+    disk.setFormatter(_GBKFormatter(FORMAT))
+    logging.basicConfig(level=logging.INFO, handlers=[disk, screen], force=True)
+    return screen
+
+
+class _Sender(logging.Handler):
+    def __init__(self, connection):
+        super().__init__()
+        self.connection = connection
+        self.setFormatter(logging.Formatter("%(message)s"))
+
+    def emit(self, record):
+        try:
+            self.connection.send((record.created, record.levelno, self.format(record)))
+        except (EOFError, OSError):
+            self.handleError(record)
+
+
+def _receive(connection):
+    with connection:
+        try:
+            while True:
+                created, level, message = connection.recv()
+                record = logging.LogRecord('review', level, '', 0, message, (), None)
+                record.created = created
+                record.msecs = int((created % 1) * 1000)
+                logging.getLogger().handle(record)
+        except (EOFError, OSError):
+            return
+
+
+def _review(connection, device, source, target, preview):
+    review_preview.connect(preview)
+    with connection:
+        config = Path('config.txt')
+        verbose = config.exists() and any(line.replace(b' ', b'') == b'debug=1'
+                                           for line in config.read_bytes().splitlines())
+        logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO,
+                            handlers=[_Sender(connection)], force=True)
+        try:
+            module = get_device_module(device)
+            module.process_all_files(1, source, target)
+        except Exception:
+            logging.exception("复判进程异常退出，设备=%s", device)
+            raise
+
+
+class ReviewProcess:
+    def __init__(self, device, source, target):
+        ctx = multiprocessing.get_context('spawn')
+        reader, sender = ctx.Pipe(duplex=False)
+        self.preview = review_preview.PreviewBuffer(ctx)
+        self.process = ctx.Process(target=_review, args=(sender, device, source, target, self.preview))
+        self.reader = threading.Thread(target=_receive, args=(reader,), daemon=True)
+        try:
+            self.process.start()
+        except Exception:
+            reader.close()
+            raise
+        finally:
+            sender.close()
+        self.reader.start()
+
+    def close(self):
+        if self.process.is_alive():
+            self.process.terminate()
+        self.process.join()
+        self.reader.join(timeout=1)
+        self.process.close()
