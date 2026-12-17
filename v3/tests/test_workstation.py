@@ -205,6 +205,28 @@ class WorkstationTest(unittest.TestCase):
             controls['close'].click()
             self.assertTrue(w.isHidden())
 
+    def test_review_filter_does_not_hide_alerts_or_discard_history(self):
+        w = self.win
+        w.show_review_options('奔创SMTv2')
+        for level, msg in [(logging.DEBUG, '软件启动'), (logging.DEBUG, '单板 NG 汇总 OK'),
+                           (logging.DEBUG, '[心跳] 空闲'), (logging.INFO, 'a.jpg OK'),
+                           (logging.INFO, 'b.jpg NG'), (logging.ERROR, '异常'), (logging.WARNING, '警告')]:
+            w.screen_log.handle(logging.LogRecord('test', level, '', 0, msg, (), None))
+        w.update_log()
+        text = w.logTextBox.toPlainText
+        self.assertEqual(len(text().splitlines()), 2)
+        self.assertIn('a.jpg OK', text())
+        self.assertIn('b.jpg NG', text())
+        w.show_custom_error_message.assert_called_once()
+        for level, count in [('DEBUG', 7), ('INFO', 4), ('WARNING', 2), ('ERROR', 1)]:
+            w.logFilter.setCurrentIndex(w.logFilter.findData(level))
+            self.assertEqual(len(text().splitlines()), count)
+            self.assertIn('异常', text())
+        w.show_review_options('神州')
+        self.assertIn('软件启动', text())
+        w.show_review_options('奔创SMT')
+        self.assertEqual(len(text().splitlines()), 2)
+
     def test_paused_log_catches_up_and_reports_errors(self):
         w = self.win
         w.followLog.click()

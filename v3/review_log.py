@@ -52,6 +52,8 @@ class ScreenLog(logging.Handler):
 
 
 def configure(path='check.log'):
+    # 仅开启本程序的调试日志，避免第三方库刷屏。界面等级不改变写盘端。
+    logging.getLogger("aoi").setLevel(logging.DEBUG)
     screen = ScreenLog()
     # 仅回看最后 64 KiB；不再因历史 ERROR 触发弹窗。
     try:
@@ -104,6 +106,7 @@ def _review(connection, device, source, target, preview):
         logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO,
                             handlers=[_Sender(connection)], force=True)
         try:
+            logging.getLogger("aoi").setLevel(logging.DEBUG)
             module = get_device_module(device)
             module.process_all_files(1, source, target)
         except Exception:

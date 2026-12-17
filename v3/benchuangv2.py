@@ -7,6 +7,7 @@ import sys
 import time
 import shutil
 import logging
+logger = logging.getLogger("aoi." + __name__)
 import re
 import getpass
 import socket
@@ -119,7 +120,7 @@ CAD_TO_IMAGE_ANGLE = {
 
 logging.basicConfig(
     filename='check.log',
-    level=logging.INFO,
+    level=logging.DEBUG,
     format='%(asctime)s - %(levelname)s - %(message)s',
 )
 
@@ -129,7 +130,7 @@ providers = ['CPUExecutionProvider']
 
 try:
     yolo_obb_session = ort.InferenceSession("./model/benchuang_obb.onnx", providers=providers)
-    logging.info("载入模型：奔创OBB检测模型 (ONNX) 成功")
+    logger.info("载入模型：奔创OBB检测模型 (ONNX) 成功")
 except Exception as e:
     logging.error(f"OBB模型加载失败: {e}")
     print(f"OBB模型加载提示: {e}")
@@ -172,7 +173,7 @@ class FileOpLogger:
         return p if len(p) <= max_len else "..." + p[-(max_len - 3):]
 
     @staticmethod
-    def log(op, src=None, dst=None, result="OK", extra="", level=logging.INFO):
+    def log(op, src=None, dst=None, result="OK", extra="", level=logging.DEBUG):
         ts = _current_board_ctx.get('ts') or '-'
         stage = _current_board_ctx.get('stage') or '-'
         parts = [f"[文件操作][板={ts}|{stage}] {op}"]
@@ -184,7 +185,7 @@ class FileOpLogger:
             parts.append(extra)
         if result != "OK":
             parts.append(f"result={result}")
-        logging.log(level, " | ".join(parts))
+        logger.log(level, " | ".join(parts))
 
 
 class FS:
@@ -225,7 +226,7 @@ class FS:
             return True
         except Exception as e:
             FileOpLogger.log("删除目录失败", src=path, result=str(e),
-                             level=logging.WARNING if not ignore_errors else logging.INFO)
+                             level=logging.WARNING if not ignore_errors else logging.DEBUG)
             return ignore_errors
 
     @staticmethod
@@ -334,7 +335,7 @@ def read_threshold_from_config(config_path='config.txt', directory='.'):
 
         _cached_config = (okrange_value, collect_value, lag_value, debug_value, shopfloor_value, max_ng_value)
         _last_config_mtime = current_mtime
-        logging.info(f"配置已更新: 阈值来自 benchuangV2.xlsx, collect={collect_value}, lag={lag_value}, "
+        logger.debug(f"配置已更新: 阈值来自 benchuangV2.xlsx, collect={collect_value}, lag={lag_value}, "
                      f"debug={debug_value}, shopfloor={shopfloor_value}, max={max_ng_value}")
         return _cached_config
     except Exception as e:
@@ -381,7 +382,7 @@ def wait_io_for_path(dir_path, base_lag):
         time.sleep(sample_interval)
         curr_sig = get_folder_signature(dir_path)
         if curr_sig == prev_sig:
-            logging.info(f"[IO稳定] 目录已稳定，可安全处理: {dir_path} (signature={curr_sig})")
+            logger.debug(f"[IO稳定] 目录已稳定，可安全处理: {dir_path} (signature={curr_sig})")
             return
         prev_sig = curr_sig
     logging.warning(f"[IO稳定] 目录持续更新超过 {max_rounds * sample_interval:.1f}s，为避免长期阻塞仍继续处理: {dir_path}")
@@ -420,7 +421,7 @@ def _mark_ok_board_handled(timestamp):
     try:
         with open(_OK_HANDLED_FILE, 'w', encoding='utf-8') as f:
             json.dump(d, f)
-        logging.info(f"[OK板同步] 已标记 OK 板时间戳: {timestamp}")
+        logger.debug(f"[OK板同步] 已标记 OK 板时间戳: {timestamp}")
     except Exception as e:
         logging.warning(f"保存已处理 OK 板记录失败: {e}")
 
@@ -584,7 +585,7 @@ def remove_empty_dirs(path, stop_path):
         while current and current.startswith(stop_path) and current != stop_path:
             if os.path.exists(current) and os.path.isdir(current) and not os.listdir(current):
                 os.rmdir(current)
-                logging.info(f"已自动向上清理空单板层级目录: {current}")
+                logger.debug(f"已自动向上清理空单板层级目录: {current}")
                 current = os.path.dirname(current)
             else:
                 break
@@ -783,7 +784,7 @@ def update_resultdata_xml(xml_path, ai_ok_window_ids, fully_ok_part_ids):
             if part_id in fully_ok_part_ids:
                 root.remove(item)
                 modified = True
-                logging.debug(f"  --> [ResultData清理] 器件 {part_id} 所有 NG 窗口均复判为OK，已移除该器件节点")
+                logger.debug(f"  --> [ResultData清理] 器件 {part_id} 所有 NG 窗口均复判为OK，已移除该器件节点")
                 continue
             if part_id in ai_ok_window_ids:
                 ok_winds_for_part = ai_ok_window_ids[part_id]
@@ -811,14 +812,14 @@ def update_resultdata_xml(xml_path, ai_ok_window_ids, fully_ok_part_ids):
                                 bisok_node.text = 'true'
                             cleared_wnd_count += 1
                             modified = True
-                            logging.debug(f"  --> [ResultData修改] 器件 {part_id} 窗口 {matched_win_id} 属性已修改为OK状态")
+                            logger.debug(f"  --> [ResultData修改] 器件 {part_id} 窗口 {matched_win_id} 属性已修改为OK状态")
                     if cleared_wnd_count > 0:
                         m_n_defect_wnd_node = insp_defect.find('m_nDefectWnd')
                         if m_n_defect_wnd_node is not None and m_n_defect_wnd_node.text:
                             try:
                                 current_cnt = int(m_n_defect_wnd_node.text)
                                 m_n_defect_wnd_node.text = str(max(0, current_cnt - cleared_wnd_count))
-                                logging.debug(f"  --> [ResultData计数] 器件 {part_id} 的 m_nDefectWnd (NG计数) 已减去 {cleared_wnd_count}")
+                                logger.debug(f"  --> [ResultData计数] 器件 {part_id} 的 m_nDefectWnd (NG计数) 已减去 {cleared_wnd_count}")
                             except ValueError:
                                 pass
         if modified:
@@ -826,7 +827,7 @@ def update_resultdata_xml(xml_path, ai_ok_window_ids, fully_ok_part_ids):
             try:
                 tree.write(tmp_xml, encoding='utf-8', xml_declaration=True)
                 if FS.replace(tmp_xml, xml_path):
-                    logging.info(f"  --> [ResultData同步] 成功保存更新: {xml_path}")
+                    logger.debug(f"  --> [ResultData同步] 成功保存更新: {xml_path}")
             except Exception as e:
                 FileOpLogger.log("XML覆写失败", src=xml_path, result=str(e), level=logging.WARNING)
                 try:
@@ -1302,7 +1303,7 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
     loop_nodes = container_nodes if is_container_mode else (root.findall('.//PartData') or root.findall('.//PARTDATA'))
 
     part_count = len(loop_nodes)
-    logging.info(f"开始复判单板: Board={board_code}, Job={program_name}, Lot={task_order}, 器件数={part_count}")
+    logger.debug(f"开始复判单板: Board={board_code}, Job={program_name}, Lot={task_order}, 器件数={part_count}")
 
     total_win_checked = 0
     total_win_ok = 0
@@ -1351,7 +1352,7 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
                                        ref=ref_id, code=part_code_from_xml, package=package_name, defect='',window='')
                 except Exception:
                     logging.exception('[样本] 跳过无法归档的未匹配器件')
-            logging.debug("[复判规则] 跳过器件=%s@%s 位号=%s 料号=%s 封装=%s",
+            logger.debug("[复判规则] 跳过器件=%s@%s 位号=%s 料号=%s 封装=%s",
                          parent_id, part_id, ref_id, part_code_from_xml, package_name)
             continue
 
@@ -1403,7 +1404,7 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
                     model, threshold = models.get(algo_type, (None, None))
                     session = yolo_obb_session if model == OBB_MODEL_NAME else sessions.get(model)
                     if session is None or (algo_type == '0' and not is_mount):
-                        logging.debug("[复判规则] 跳过器件=%s@%s 位号=%s 封装=%s 窗口=%s Type=%s Mount=%s",
+                        logger.debug("[复判规则] 跳过器件=%s@%s 位号=%s 封装=%s 窗口=%s Type=%s Mount=%s",
                                      parent_id, part_id, ref_id, package_name, win_id, raw_type, is_mount)
                         routes.clear()
                         break
@@ -1506,9 +1507,12 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
                 image_name_for_csv = f"{original_base_name}_{safe_part_code}_{safe_ref_id}_{part_algo_log}_{part_final_res}.jpg"
             write_to_history(task_order, program_name, board_code, image_name_for_csv,
                              part_algo_log, part_final_res, detection_info_str)
+            logger.info("[V2] %s  %s  位号=%s  算法=%s  通过窗口=%s/%s  板=%s",
+                        image_name, part_final_res, ref_id, part_algo_log,
+                        part_ai_rescued_count, part_window_count, board_code)
             publish(image_path, part_final_check, img_for_dim)
 
-    logging.info(f"单板 {board_code} 复判完成：共检查支持的NG窗口 {total_win_checked} 个，AI 复判为 OK 的窗口 {total_win_ok} 个")
+    logger.debug(f"单板 {board_code} 复判完成：共检查支持的NG窗口 {total_win_checked} 个，AI 复判为 OK 的窗口 {total_win_ok} 个")
 
     deleted_part_count = 0
     for parent, child in nodes_to_remove:
@@ -1595,7 +1599,7 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
                 test_component=part_count_from_xml, task_order=task_order,
                 program_name=program_name, m_name=m_name,
                 components=shopfloor_components, suffix='')
-            logging.info(f"  --> [ShopFloor看板] 复判全OK板追踪XML生成成功: {sf_filepath}")
+            logger.debug(f"  --> [ShopFloor看板] 复判全OK板追踪XML生成成功: {sf_filepath}")
         except Exception as e:
             logging.error(f"  --> [ShopFloor看板] 生成追踪XML报告时异常: {e}")
         sync_and_move_board_packages.ok_xml_content = ok_content
@@ -1605,7 +1609,7 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
         try:
             tree.write(tmp_xml, encoding='utf-8', xml_declaration=True)
             if FS.replace(tmp_xml, xml_path):
-                logging.info("已将复判通过的局部窗口状态进行修改或清理")
+                logger.debug("已将复判通过的局部窗口状态进行修改或清理")
         except Exception as e:
             FileOpLogger.log("XML覆写失败", src=xml_path, result=str(e), level=logging.WARNING)
             try:
@@ -1631,7 +1635,7 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
                     test_component=len(shopfloor_components),
                     task_order=task_order, program_name=program_name,
                     m_name=m_name, components=shopfloor_components, suffix='-part')
-                logging.info(f"  --> [ShopFloor看板] 局部复判OK器件追踪XML(-part)生成成功: {part_filepath}")
+                logger.debug(f"  --> [ShopFloor看板] 局部复判OK器件追踪XML(-part)生成成功: {part_filepath}")
             except Exception as e:
                 logging.error(f"  --> [ShopFloor看板] 生成 -part 追踪XML时异常: {e}")
     return False
@@ -1812,7 +1816,7 @@ def sync_and_move_board_packages(root_dir, src_base, dst_base, is_now_all_ok=Fal
                 content = getattr(sync_and_move_board_packages, 'ok_xml_content', '')
                 FS.makedirs(target_dir)
                 FS.write_text(ok_xml_file_path, content, encoding='utf-8')
-                logging.info(f"AI 成功将当前单板包转为 OK 板格式同步至维修站: {target_dir}")
+                logger.debug(f"AI 成功将当前单板包转为 OK 板格式同步至维修站: {target_dir}")
             else:
                 FileOpLogger.log("协同数据复制同步至维修站", src=src_path, dst=target_dir)
 
@@ -1892,16 +1896,16 @@ def sync_non_board_files(directory, resPath):
             src_item = os.path.join(directory, item)
             dst_item = os.path.join(resPath, item)
             if os.path.exists(dst_item):
-                logging.info(f"目标已存在，跳过同步: {dst_item}")
+                logger.debug(f"目标已存在，跳过同步: {dst_item}")
                 continue
             if os.path.isdir(src_item):
                 if safe_copytree_with_retry(src_item, dst_item):
-                    logging.info(f"根目录文件夹同步成功: {src_item} -> {dst_item}")
+                    logger.debug(f"根目录文件夹同步成功: {src_item} -> {dst_item}")
                 else:
                     logging.error(f"根目录文件夹同步失败: {src_item}")
             elif os.path.isfile(src_item):
                 if safe_copy_file(src_item, dst_item):
-                    logging.info(f"根目录文件同步成功: {src_item} -> {dst_item}")
+                    logger.debug(f"根目录文件同步成功: {src_item} -> {dst_item}")
                 else:
                     logging.error(f"根目录文件同步失败: {src_item}")
     except Exception as e:
@@ -2115,7 +2119,7 @@ class _Monitor:
                 records = _parse_buffer(data)
                 if data != previous:
                     first = parse_ngbuffer_record(records[0]) if records else '-'
-                    logging.info("[NGBuffer监控] 当前%d条 首板=%s", len(records), first)
+                    logger.debug("[NGBuffer监控] 当前%d条 首板=%s", len(records), first)
                     previous = data
                 self.buffer_ts = {parse_ngbuffer_record(r) for r in records}
                 # 两次采样都存在的完整记录才可处理。设备持续追加时，已稳定的行可先出队。
@@ -2225,7 +2229,7 @@ def _handle_candidate(candidate, directory, resPath, buffer_src, lag):
         data = _read_bytes(buffer_src)
         if any(parse_ngbuffer_record(r) == ts for r in _parse_buffer(data)):
             return
-        logging.info("[%s] 搬运 %s", kind, path)
+        logger.debug("[%s] 搬运 %s", kind, path)
         if kind == '孤儿':
             cleaned = _move_orphan_board(path, dst, src_base=image_root)
         else:
@@ -2257,22 +2261,22 @@ def process_all_files(check, directory, resPath):
         logging.warning(f"切换工作目录失败: {e}")
 
     try:
-        logging.info(f"[诊断] 运行账号: {getpass.getuser()}@{socket.gethostname()}")
+        logger.debug(f"[诊断] 运行账号: {getpass.getuser()}@{socket.gethostname()}")
     except Exception:
         pass
-    logging.info(f"[诊断] cwd={os.getcwd()}")
-    logging.info(f"[诊断] directory={repr(directory)}")
-    logging.info(f"[诊断] resPath={repr(resPath)}")
-    logging.info(
+    logger.debug(f"[诊断] cwd={os.getcwd()}")
+    logger.debug(f"[诊断] directory={repr(directory)}")
+    logger.debug(f"[诊断] resPath={repr(resPath)}")
+    logger.debug(
         f"[诊断] 残留扫描阈值: OK.xml/NG.xml残留板={RESIDUAL_MIN_AGE_SECONDS}s "
         f"({RESIDUAL_MIN_AGE_SECONDS/60:.0f}分钟), "
         f"孤儿板={ORPHAN_MIN_AGE_SECONDS}s ({ORPHAN_MIN_AGE_SECONDS/60:.0f}分钟), "
         f"MAX_NG_PER_BATCH={MAX_NG_PER_BATCH}"
     )
-    logging.info(f"========================================")
-    logging.info(f"开始监控，设备源路径（directory）: {directory}")
-    logging.info(f"维修站目标路径（resPath）: {resPath}")
-    logging.info(f"========================================")
+    logger.debug(f"========================================")
+    logger.debug(f"开始监控，设备源路径（directory）: {directory}")
+    logger.debug(f"维修站目标路径（resPath）: {resPath}")
+    logger.debug(f"========================================")
 
     parent_dir = os.path.dirname(directory) if os.path.dirname(directory) else '.'
     historyPath = os.path.join(parent_dir, 'history')
@@ -2283,7 +2287,7 @@ def process_all_files(check, directory, resPath):
     buffer_dst = os.path.join(resPath, 'TempInspResult', 'NGBufferDataList.csv')
     if os.path.normcase(os.path.abspath(buffer_src)) == os.path.normcase(os.path.abspath(buffer_dst)):
         raise ValueError("NGBuffer 源和目标不能相同")
-    logging.info("[诊断] 网络路径=%s，NGBuffer轮询间隔=%.1fs", _is_network_path(directory), POLL_SECONDS)
+    logger.debug("[诊断] 网络路径=%s，NGBuffer轮询间隔=%.1fs", _is_network_path(directory), POLL_SECONDS)
     review_models = ReviewModels(RULES_PATH, yolo_obb_session)
     review_models.refresh(startup=True)
     with _Monitor(buffer_src, os.path.join(directory, 'Image')) as monitor:
@@ -2362,7 +2366,7 @@ def _run_monitor(check, monitor, directory, resPath, okPath, ngPath, buffer_src,
                     if completed:
                         pending = dict(source=buffer_src, target=buffer_dst,
                                        items=completed, delivered=False)
-                        logging.info("[NGBuffer回写] 准备提交 %d 条", len(completed))
+                        logger.debug("[NGBuffer回写] 准备提交 %d 条", len(completed))
 
             monitor.worker.set('空闲')
         except Exception:
@@ -2389,7 +2393,7 @@ def _process_records(records, records_to_append, pending_ok_files, ng_skip_until
     ng_records = [r for r in records if '@OK@' not in r[1]]
 
     if ok_records:
-        logging.info(f"[OK批量] 本轮处理 {len(ok_records)} 条 @OK@ 记录")
+        logger.debug(f"[OK批量] 本轮处理 {len(ok_records)} 条 @OK@ 记录")
         for rec in ok_records:
             timestamp = parse_ngbuffer_record(rec)
 
@@ -2463,8 +2467,8 @@ def _process_records(records, records_to_append, pending_ok_files, ng_skip_until
                 processable_ng.append(rec)
 
         if pending_ng:
-            logging.info(f"[NG批量] {len(pending_ng)} 条处于冷却期，跳过不占名额")
-        logging.info(f"[NG批量] 可处理 {len(processable_ng)} 条（上限 {MAX_NG_PER_BATCH}）")
+            logger.debug(f"[NG批量] {len(pending_ng)} 条处于冷却期，跳过不占名额")
+        logger.debug(f"[NG批量] 可处理 {len(processable_ng)} 条（上限 {MAX_NG_PER_BATCH}）")
 
         to_process = processable_ng[:MAX_NG_PER_BATCH]
 

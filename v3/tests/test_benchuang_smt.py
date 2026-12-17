@@ -54,10 +54,28 @@ class SMTReviewTest(unittest.TestCase):
         self.assertTrue(all(r["PARTCODE"] == "08730004-002" and not r["ALGO_TYPE"] for r in rows))
         return [r["FLAG"] for r in rows], infer.call_count
 
+    def test_loading_logged_once_across_boards(self):
+        self.configure(("*", None, "L_LIFT", self.rc, .86))
+        with patch("benchuang_review.ort.InferenceSession") as session, self.assertLogs(level="DEBUG") as logs:
+            output = session.return_value.get_outputs.return_value.__getitem__.return_value
+            output.shape = [1, 2]
+            self.models.refresh(startup=True)
+            self.models.refresh()
+            self.models.refresh()
+        session.assert_called_once()
+        info = [r.getMessage() for r in logs.records if r.levelno == logging.INFO]
+        for prefix in ("[复判规则] 已加载", "[复判模型] 已加载", "[启动] 二分类模型已加载"):
+            self.assertEqual(sum(line.startswith(prefix) for line in info), 1)
+
     def test_shared_score_separate_thresholds(self):
         self.configure(("*", None, "L_LIFT", self.rc, .85),
                        ("*", None, "S_NO_SOLDER", self.rc, .95))
-        self.assertEqual(self.process(), (["AIOK", "AING"], 1))
+        with self.assertLogs(level="INFO") as logs:
+            self.assertEqual(self.process(), (["AIOK", "AING"], 1))
+        results = [r.getMessage() for r in logs.records if r.levelno == logging.INFO and r.getMessage().startswith("[V4]")]
+        self.assertEqual(len(results), 2)
+        self.assertIn("1@374.jpg  OK", results[0])
+        self.assertIn("1@374.jpg  NG", results[1])
         self.configure(("*", None, "L_LIFT", self.rc, .99),
                        ("*", None, "S_NO_SOLDER", self.rc, .88))
         self.assertEqual(self.process("next"), (["AING", "AIOK"], 1))

@@ -5,6 +5,7 @@ import csv
 from functools import lru_cache
 import io
 import logging
+logger = logging.getLogger("aoi." + __name__)
 import math
 import os
 from pathlib import Path
@@ -35,7 +36,7 @@ if not root_logger.handlers:
     formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
     file_handler.setFormatter(formatter)
     root_logger.addHandler(file_handler)
-    root_logger.setLevel(logging.INFO)
+    root_logger.setLevel(logging.DEBUG)
 
 # ================= OBB 模型 226 类（与训练 data.yaml 顺序一致） =================
 OBB_CLASS_NAMES = [
@@ -127,7 +128,7 @@ try:
     yolo_obb_session = ort.InferenceSession(
         "./model/benchuang_obb.onnx", providers=providers
     )
-    logging.info("载入模型：奔创OBB检测模型 (ONNX) 成功")
+    logger.info("载入模型：奔创OBB检测模型 (ONNX) 成功")
 except Exception as e:
     logging.error(f"OBB模型加载失败: {e}")
 
@@ -139,7 +140,7 @@ def _foreign_model():
         from ultralytics import YOLO
         model = YOLO("./model/feiliao.pt")
         model.eval()
-        logging.info("载入异物检测模型 feiliao.pt 成功")
+        logger.info("载入异物检测模型 feiliao.pt 成功")
         return model
     except Exception:
         logging.exception("异物检测模型加载失败，相关窗口保留 AING")
@@ -439,7 +440,7 @@ def copy_image_with_suffix(src_path, dest_folder, ngtype, result):
         counter += 1
     try:
         shutil.copy(src_path, dest_path)
-        logging.debug(f"图片已复制到 {dest_path}")
+        logger.debug(f"图片已复制到 {dest_path}")
     except Exception as e:
         logging.error(f"归档图片复制失败: {e}")
 
@@ -532,7 +533,7 @@ def get_angle_from_xml(xml_path):
                 if angle_elem is not None and angle_elem.text is not None:
                     try:
                         angle_value = float(angle_elem.text)
-                        logging.debug(f"从XML获取原始角度: {angle_value}")
+                        logger.debug(f"从XML获取原始角度: {angle_value}")
                         return angle_value
                     except ValueError:
                         logging.warning(
@@ -546,7 +547,7 @@ def get_angle_from_xml(xml_path):
                     if sub.tag.split("}")[-1].lower() == "a" and sub.text is not None:
                         try:
                             angle_value = float(sub.text.strip())
-                            logging.debug(f"从XML获取原始角度: {angle_value}")
+                            logger.debug(f"从XML获取原始角度: {angle_value}")
                             return angle_value
                         except ValueError:
                             pass
@@ -672,7 +673,7 @@ class _BoardReview:
                                            ref=ref,code=code,package='',defect=defect,window=window)
                     except Exception:
                         logging.exception('[样本] 未匹配器件无法收集')
-                logging.debug("[SMT] 跳过 %s 位号=%s 料号=%s 窗口=%s NG_NAME=%s，保留 AING",
+                logger.debug("[SMT] 跳过 %s 位号=%s 料号=%s 窗口=%s NG_NAME=%s，保留 AING",
                              stem, ref, code, window, defect)
                 continue
             if not _valid_id(array, part):
@@ -707,13 +708,15 @@ class _BoardReview:
             result = "OK" if ok else "NG"
             self.passed += int(ok)
             details = f"{model} threshold={threshold} {note} win={window} cached={int(cached)}"
-            logging.debug("[SMT] 器件=%s 窗口=%s NG_NAME=%s 模型=%s 复用=%s 结果=%s %s",
+            logger.debug("[SMT] 器件=%s 窗口=%s NG_NAME=%s 模型=%s 复用=%s 结果=%s %s",
                          stem, window, defect, model, cached, row["FLAG"], note)
             task = next((row[k].strip() for k in ("TASK_ORDER", "TASKORDER", "LOT_NO", "LOTNO", "LOT", "任务令")
                          if row.get(k, "").strip()), "Unknown")
             barcode = row.get("ARRAY_BARCODE", "").strip() or row.get("BOARD_BARCODE", "").strip()
             write_to_history(task, row.get("JOBNAME", ""), barcode,
                              path.stem, defect, result, details)
+            logger.info("[V4] %s  %s  位号=%s  窗口=%s  算法=%s  板=%s",
+                        path.name, result, ref, window, row["NG_NAME"], barcode or self.folder.name)
             if previous_ok != ok:
                 publish(path, row["FLAG"], None if cached else image)
             if self.collect in (1, 2):
@@ -783,7 +786,7 @@ def _process_folder(folder, xml_root, models, settings, history, output, stage):
     for source in sources:
         stage.set(f"读取CSV {source.name}")
         original, header, rows = _read_csv(source)
-        logging.info("[SMT] 单板=%s CSV=%s 记录=%d", folder.name, source.name, len(rows))
+        logger.debug("[SMT] 单板=%s CSV=%s 记录=%d", folder.name, source.name, len(rows))
         for row in rows:
             array, part = row["ARRAY"].strip(), row["PARTID"].strip()
             if _valid_id(array, part):
@@ -791,7 +794,7 @@ def _process_folder(folder, xml_root, models, settings, history, output, stage):
         board.review(rows)
         stage.set(f"归档CSV {source.name}")
         _archive_csv(source, original, header, rows, history, output)
-    logging.info("[SMT] 单板=%s 已归档 %d 份 CSV，已复判=%d，判过=%d，复用=%d",
+    logger.debug("[SMT] 单板=%s 已归档 %d 份 CSV，已复判=%d，判过=%d，复用=%d",
                  folder.name, len(sources), len(board.results) + board.reused, board.passed, board.reused)
     stage.set(f"清理已归档目录 {folder.name}")
     _cleanup_archived(folder, images, stems)
@@ -822,7 +825,7 @@ def process_all_files(check, directory, xmlPath):
         stage.set("启动加载模型")
         models = ReviewModels(RULES_PATH, yolo_obb_session, smt=True)
         models.refresh(startup=True)
-        logging.info("[SMT] 输入=%s XML=%s 规则=%s 输出=%s", root, xml_root, RULES_PATH, output)
+        logger.debug("[SMT] 输入=%s XML=%s 规则=%s 输出=%s", root, xml_root, RULES_PATH, output)
         retry_after = {}
         while check:
             try:

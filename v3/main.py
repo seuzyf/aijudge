@@ -1,4 +1,5 @@
 import logging
+logger = logging.getLogger("aoi." + __name__)
 import multiprocessing
 import os
 import re
@@ -70,11 +71,11 @@ def set_auto_start(enable):
             if enable:
                 cmd = _get_startup_command()
                 winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, cmd)
-                logging.info(f"已开启开机自启: {cmd}")
+                logger.debug(f"已开启开机自启: {cmd}")
             else:
                 try:
                     winreg.DeleteValue(key, APP_NAME)
-                    logging.info("已关闭开机自启")
+                    logger.debug("已关闭开机自启")
                 except FileNotFoundError:
                     pass
         finally:
@@ -318,7 +319,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
         self.dataTimer = QTimer(self)
         self.dataTimer.timeout.connect(self.ShowResult)
         self.show_default_image()
-        logging.info("软件启动")
+        logger.debug("软件启动")
         # ---------- 自动重启定时器 ----------
         self.restart_timer = QTimer(self)
         self.restart_timer.setSingleShot(True)
@@ -410,14 +411,14 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
             self.state.setText('系统将在 60 秒后自动启动复判')
             self.auto_start_countdown_timer.start(1000)
             self.auto_start_timer.start(60000)
-            logging.info('配置已就绪，启动1分钟自动启动倒计时')
+            logger.debug('配置已就绪，启动1分钟自动启动倒计时')
 
     def auto_start_check(self):
         """1分钟后自动启动复判"""
         if self.user_interacted:
-            logging.info("用户已手动操作，跳过自动启动")
+            logger.debug("用户已手动操作，跳过自动启动")
             return
-        logging.info("1分钟自动启动复判")
+        logger.debug("1分钟自动启动复判")
         self.btnStartCheckClk()
 
     def update_auto_start_countdown(self):
@@ -430,7 +431,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
 
     def auto_restart_check(self):
         """30秒后自动重新启动复判"""
-        logging.info("自动重新启动复判")
+        logger.debug("自动重新启动复判")
         self.btnStartCheckClk()
 
     def update_countdown(self):
@@ -487,7 +488,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
                 QSystemTrayIcon.Information,
                 2000
             )
-            logging.info(f"通过托盘菜单{'开启' if checked else '关闭'}开机自启")
+            logger.debug(f"通过托盘菜单{'开启' if checked else '关闭'}开机自启")
         else:
             # 设置失败，恢复勾选状态
             self.tray_auto_start_action.setChecked(not checked)
@@ -596,7 +597,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
             if self.worker:
                 self.worker.close()
                 self.worker = None
-            logging.info('软件退出')
+            logger.debug('软件退出')
             self.tray_icon.hide()
             QApplication.instance().quit()
 
@@ -623,7 +624,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
         self.show_device()
         self.dataTimer.start(1000)
         self.ShowResult()
-        logging.info('已启动复判，设备 %s', self.device)
+        logger.debug('已启动复判，设备 %s', self.device)
 
     def btnStopCheckClk(self):
         if self.checking_start:
@@ -642,7 +643,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
         self.set_running(False)
         self.show_default_image()
         self.ShowResult()
-        logging.info('已停止复判，启动30秒自动重启')
+        logger.debug('已停止复判，启动30秒自动重启')
 
         self.runLabel.show_state('restart')
         self.countdown_seconds = 30
@@ -839,7 +840,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
                 output.write(content)
             os.replace(temp, path)
             temp = None
-            logging.info('配置文件 %s 已更新', path)
+            logger.debug('配置文件 %s 已更新', path)
             return True
         except (OSError, UnicodeError) as exc:
             logging.error('保存配置文件失败 %s', exc)

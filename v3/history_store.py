@@ -2,6 +2,7 @@
 import csv
 import io
 import logging
+logger = logging.getLogger("aoi." + __name__)
 import os
 from datetime import datetime
 from pathlib import Path
@@ -47,7 +48,7 @@ def _migrate(path, pending):
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise OSError('迁移期间历史文件发生变化')
         os.replace(temp, path)
-        logging.info("历史记录已升级，原文件备份于 %s", backup)
+        logger.debug("历史记录已升级，原文件备份于 %s", backup)
     finally:
         temp.unlink(missing_ok=True)
 

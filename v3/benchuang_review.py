@@ -1,6 +1,7 @@
 """奔创 SMT 和 SMT v2 共用的复判规则、二分类模型和阶段日志。"""
 import io
 import logging
+logger = logging.getLogger("aoi." + __name__)
 import re
 import time
 from functools import lru_cache
@@ -41,7 +42,7 @@ def compile_rules(contents, smt=False):
             if not any(values[:field_count]):
                 if smt:
                     # V4 预填算法和模型，用户指定器件范围后才启用这行。
-                    logging.info("[复判规则] 第 %d 行未填 REFID 和 PARTCODE，跳过模板行", line)
+                    logger.debug("[复判规则] 第 %d 行未填 REFID 和 PARTCODE，跳过模板行", line)
                     continue
                 raise ValueError(f"第 {line} 行至少填写一个器件字段")
             patterns = []
@@ -90,7 +91,7 @@ def compile_rules(contents, smt=False):
             rules.append((line, patterns, types, (model or None) if types else None, threshold))
     finally:
         workbook.close()
-    logging.info("[复判规则] 已加载 %s，共 %d 条", "奔创SMT" if smt else "奔创SMTv2", len(rules))
+    logger.info("[复判规则] 已加载 %s，共 %d 条", "奔创SMT" if smt else "奔创SMTv2", len(rules))
     return rules
 
 
@@ -104,10 +105,10 @@ def match_rules(rules, *fields):
                    for pattern, value in zip(patterns, fields)):
             continue
         if not types:  # 报错列留空，无论 Model 是否填写均禁判整颗器件。
-            logging.info("[复判规则] 第 %d 行禁判整颗器件 %s", line, fields)
+            logger.debug("[复判规则] 第 %d 行禁判整颗器件 %s", line, fields)
             return {}
         if model is None:  # Model 留空，只禁判指定报错，优先于任意位置的放行规则。
-            logging.info("[复判规则] 第 %d 行禁判器件 %s 的报错 %s", line, fields, ','.join(sorted(types)))
+            logger.debug("[复判规则] 第 %d 行禁判器件 %s 的报错 %s", line, fields, ','.join(sorted(types)))
             blocked.update(types)
         else:
             for algo_type in types:
@@ -139,7 +140,7 @@ class ReviewModels:
             shape = logits.shape or []
             if len(shape) != 2 or (isinstance(shape[1], int) and shape[1] != 2):
                 raise ValueError(f"二分类输出形状错误 {shape}")
-            logging.info("[复判模型] 已加载二分类模型 %s", path)
+            logger.info("[复判模型] 已加载二分类模型 %s", path)
             return session
         except Exception as exc:
             logging.error("[复判模型] 加载失败 %s，相关窗口保留 NG，%s", path, exc)
@@ -172,7 +173,7 @@ class ReviewModels:
         self.cache = current
         if startup:
             loaded = sum(entry is not None for _, entry in current.values())
-            logging.info("[启动] 二分类模型已加载 %d/%d，固定 OBB %s", loaded, len(current),
+            logger.info("[启动] 二分类模型已加载 %d/%d，固定 OBB %s", loaded, len(current),
                          "已加载" if self.obb_session is not None else "未加载")
         return rules, sessions
 
@@ -246,5 +247,5 @@ def log_heartbeat(stop, stages, interval=10):
                 logging.warning("[慢操作] %s %s 已持续%.1fs", stage.name, label, now - started)
                 warned[stage] = started
         if now >= next_heartbeat:
-            logging.info("[心跳] %s", ' '.join(stage.describe() for stage in stages))
+            logger.debug("[心跳] %s", ' '.join(stage.describe() for stage in stages))
             next_heartbeat = now + interval

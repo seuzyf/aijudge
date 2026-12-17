@@ -1,5 +1,7 @@
 """AOI 工作站 · 暖纸色、线框图和反色统计带。"""
+import logging
 import re
+from collections import deque
 import sys
 from pathlib import Path
 
@@ -188,6 +190,28 @@ class CalendarField(W.QDateEdit):
         _chevron(self)
 
 
+class LogFilter(DropDown):
+    def __init__(self, view):
+        super().__init__()
+        self.view = view
+        self.review_mode = None
+        self.addItem('仅 INFO · 加载与复判', 'results')
+        for level in ('DEBUG', 'INFO', 'WARNING', 'ERROR'):
+            self.addItem(level + (' · 全部' if level == 'DEBUG' else ' 及以上'), level)
+        self.setToolTip('只改变界面显示，不影响文件记录和错误提示')
+        self.currentIndexChanged.connect(self.apply_level)
+
+    def set_review_mode(self, enabled):
+        if self.review_mode != enabled:
+            self.review_mode = enabled
+            self.setVisible(enabled)
+            self.setCurrentIndex(0)
+            self.apply_level()
+
+    def apply_level(self):
+        self.view.set_level(self.currentData() if self.review_mode else 'DEBUG')
+
+
 class EventLog(W.QPlainTextEdit):
     # 只标记完整的判定词，避免把 NGBuffer、NG.xml 等路径当成判定结果。
     _result = re.compile(r'(?<![a-zA-Z0-9_./\\])(?:AI)?(?:OK|NG)(?![a-zA-Z0-9_./\\])')
@@ -195,6 +219,10 @@ class EventLog(W.QPlainTextEdit):
 
     def __init__(self):
         super().__init__()
+        self.recent = deque(maxlen=3000)
+        self.minimum = logging.DEBUG
+        self.only_info = False
+        self.last_level = logging.DEBUG
         self.setUndoRedoEnabled(False)
         self.setTabStopDistance(112)
         self.setLineWrapMode(W.QPlainTextEdit.NoWrap)
@@ -214,7 +242,29 @@ class EventLog(W.QPlainTextEdit):
             self.formats[key] = style
         return self.formats[key]
 
+    def accepts(self, level):
+        return level == logging.INFO if self.only_info else level >= self.minimum
+
+    def set_level(self, name):
+        self.only_info = name == 'results'
+        self.minimum = logging.INFO if self.only_info else logging.getLevelName(name)
+        self.clear()
+        self.render_lines(deque((line for level, line in self.recent if self.accepts(level)), maxlen=300))
+
     def append_lines(self, lines):
+        visible = []
+        for line in lines:
+            # 回看文件时，异常堆栈续行继承上一条记录的等级。
+            if line[23:26] == ' - ':
+                level = logging.getLevelName(line[26:].partition(' - ')[0])
+                self.last_level = level if isinstance(level, int) else logging.DEBUG
+            self.recent.append((self.last_level, line[:1500]))
+            if self.accepts(self.last_level):
+                visible.append(line)
+        if visible:
+            self.render_lines(visible)
+
+    def render_lines(self, lines):
         bar = self.verticalScrollBar()
         at_end = bar.value() >= bar.maximum() - 2
         cursor = QtGui.QTextCursor(self.document())
@@ -491,10 +541,14 @@ class Ui_mainWindow:
         toolbar.addStretch()
         self.followLog = button('暂停滚动', 'compact', 'pause')
         self.openLog = button('打开日志', 'compact', 'open')
+        self.logTextBox = EventLog()
+        self.logFilter = LogFilter(self.logTextBox)
+        self.logLevelLabel = label("日志等级")
+        toolbar.addWidget(self.logLevelLabel)
+        toolbar.addWidget(self.logFilter)
         toolbar.addWidget(self.followLog)
         toolbar.addWidget(self.openLog)
         logs.addLayout(toolbar)
-        self.logTextBox = EventLog()
         self.logTextBox.setReadOnly(True)
         self.logTextBox.setMaximumBlockCount(300)
         logs.addWidget(self.logTextBox, 1)
@@ -515,6 +569,8 @@ class Ui_mainWindow:
         self.ruleLink.setText(book or '')
         self.ruleLink.setToolTip('打开本地规则表，保存后下一板生效' if book else '')
         self.sampleShortcut.setVisible(bool(book))
+        self.logLevelLabel.setVisible(bool(book))
+        self.logFilter.set_review_mode(bool(book))
         self.collectValue.setText({'1': '全量' if book else '开启', '2': '智能筛选'}.get(str(self.collect), '关闭'))
 
     def set_motion(self, enabled):
