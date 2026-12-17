@@ -12,7 +12,7 @@ from utils import DEVICE_MODULE_MAP
 ROOT = Path(__file__).resolve().parent
 RULES = ("benchuangV2.xlsx", "benchuangV4.xlsx")
 ICONS = ("img/icon.ico", "img/icon.png")
-BASE = ("PyInstaller", "PyQt5", "openpyxl", "numpy", "cv2", "onnxruntime")
+BASE = ("PyInstaller", "PyQt5", "openpyxl", "yaml", "numpy", "cv2", "onnxruntime")
 OPTIONAL = ("torch", "torchvision", "pandas", "PIL", "timm", "ultralytics",
             "pyautogui", "sklearn", "paddle", "paddleocr", "paddlex", "pypdfium2")
 
@@ -24,7 +24,7 @@ def model_files():
     names = {OBB_MODEL_NAME}
     for filename in RULES:
         rules = compile_rules((ROOT / filename).read_bytes(), smt=filename == "benchuangV4.xlsx")
-        names.update(model for _, _, _, model in rules if model)
+        names.update(model for _, _, _, model, _ in rules if model)
     return sorted(names)
 
 

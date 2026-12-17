@@ -10,8 +10,8 @@ import numpy as np
 import onnxruntime as ort
 
 SLOW_SECONDS = 5
-RULE_COLUMNS = ('RefID', 'PartCode', 'PackageName', 'Type', 'Model')
-SMT_COLUMNS = ('REFID', 'PARTCODE', 'NG_NAME', 'Model')
+RULE_COLUMNS = ('RefID', 'PartCode', 'PackageName', 'Type', 'Model', 'Threshold')
+SMT_COLUMNS = ('REFID', 'PARTCODE', 'NG_NAME', 'Model', 'Threshold')
 OBB_MODEL_NAME = 'benchuang_obb.onnx'
 FOREIGN_MODEL_NAME = 'feiliao.pt'
 
@@ -28,13 +28,13 @@ def compile_rules(contents, smt=False):
         header = tuple(str(cell.value or '').strip() for cell in next(rows, ()))
         expected = SMT_COLUMNS if smt else RULE_COLUMNS
         width = len(expected)
-        field_count = width - 2
+        field_count = width - 3
         if ([c.casefold() for c in header[:width]] != [c.casefold() for c in expected]
                 or any(header[width:])):
             raise ValueError(f"规则表头应为 {expected}")
         for line, cells in enumerate(rows, 2):
             values = ['' if c.value is None else str(c.value).strip() for c in cells]
-            if not any(values):
+            if not any(values[:width-1]) and not any(values[width:]):
                 continue
             if any(c.data_type in ('f', 'e') for c in cells) or any(values[width:]):
                 raise ValueError(f"第 {line} 行仅允许前 {width} 列填写常量")
@@ -55,7 +55,8 @@ def compile_rules(contents, smt=False):
                 except re.error as exc:
                     raise ValueError(f"第 {line} 行 {column} 正则表达式错误，{exc}") from exc
 
-            type_text, model = values[field_count:width]
+            type_text, model, raw_threshold = values[field_count:width]
+            threshold = None
             types = set()
             if type_text:
                 for token in re.split(r'[,，、;；\\/|]', type_text):
@@ -65,7 +66,7 @@ def compile_rules(contents, smt=False):
                         continue
                     match = re.fullmatch(r'(?:type\s*)?([0-9]+)', token, re.IGNORECASE)
                     if not match:
-                        raise ValueError(f"第 {line} 行 {expected[-2]} 无效，{token!r}")
+                        raise ValueError(f"第 {line} 行 {expected[field_count]} 无效，{token!r}")
                     types.add(str(int(match.group(1))))
                 if smt and model.casefold() == FOREIGN_MODEL_NAME:
                     model = FOREIGN_MODEL_NAME
@@ -73,8 +74,20 @@ def compile_rules(contents, smt=False):
                     raise ValueError(f"第 {line} 行 Model 需填写完整 .onnx 文件名，不能带路径，收到 {model!r}")
                 if model.casefold() == OBB_MODEL_NAME:
                     model = OBB_MODEL_NAME
+                if model:
+                    try:
+                        threshold = float(raw_threshold)
+                        if not 0 <= threshold <= 1:
+                            raise ValueError
+                    except ValueError:
+                        logging.warning("[复判规则] %s 第 %d 行 Threshold 缺失或无效 %r，"
+                                        "应为 0 到 1，对应报错保留 NG",
+                                        "benchuangV4.xlsx" if smt else "benchuangV2.xlsx",
+                                        line, raw_threshold)
+                        model = None
+                        threshold = None
             # 报错列为空时忽略 Model，包括残留的旧文件名。
-            rules.append((line, patterns, types, (model or None) if types else None))
+            rules.append((line, patterns, types, (model or None) if types else None, threshold))
     finally:
         workbook.close()
     logging.info("[复判规则] 已加载 %s，共 %d 条", "奔创SMT" if smt else "奔创SMTv2", len(rules))
@@ -84,7 +97,7 @@ def compile_rules(contents, smt=False):
 def match_rules(rules, *fields):
     models = {}
     blocked = set()
-    for line, patterns, types, model in rules:
+    for line, patterns, types, model, threshold in rules:
         if len(fields) != len(patterns):
             raise ValueError('器件字段与规则表不一致')
         if not all(pattern is None or (value and pattern.search(value))
@@ -98,7 +111,7 @@ def match_rules(rules, *fields):
             blocked.update(types)
         else:
             for algo_type in types:
-                models.setdefault(algo_type, model)
+                models.setdefault(algo_type, (model, threshold))
     return {key: model for key, model in models.items() if key not in blocked}
 
 
@@ -139,7 +152,7 @@ class ReviewModels:
             logging.error("[复判规则] 无法读取 %s，保留设备结果，%s", self.rules_path, exc)
             return None, {}
 
-        names = dict.fromkeys(name for _, _, types, name in rules
+        names = dict.fromkeys(name for _, _, types, name, _ in rules
                               if types and name and name not in (OBB_MODEL_NAME, FOREIGN_MODEL_NAME))
         sessions = {}
         current = {}
@@ -164,12 +177,12 @@ class ReviewModels:
         return rules, sessions
 
 
-def check_cls(img_bgr, threshold, cls_session):
-    """使用表格指定的模型，沿用原二分类预处理和 OK 概率阈值。"""
+def cls_score(img_bgr, cls_session):
+    """仅返回未舍入的 OK 概率，允许同一器件多个报错分别比较阈值。"""
     if cls_session is None:
-        return False, "cls_model_not_loaded"
+        return None, "cls_model_not_loaded"
     if img_bgr is None:
-        return False, "cls_no_image"
+        return None, "cls_no_image"
     try:
         resized = cv2.resize(img_bgr, (CLS_IMG_SIZE, CLS_IMG_SIZE))
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
@@ -183,16 +196,25 @@ def check_cls(img_bgr, threshold, cls_session):
         logits = out_vals[out_names.index('logits_defect')] if 'logits_defect' in out_names else out_vals[0]
 
         if logits.shape != (1, 2):
-            return False, f"cls_bad_shape{logits.shape}"
+            return None, f"cls_bad_shape{logits.shape}"
         e = np.exp(logits - logits.max(axis=1, keepdims=True))
         probs = e / e.sum(axis=1, keepdims=True)
         ok_prob = float(probs[0, 1])
-        if ok_prob >= float(threshold):
-            return True, f"cls_ok(p={ok_prob:.4f})"
-        return False, f"cls_ng(p={ok_prob:.4f},th={threshold:.2f})"
+        return ok_prob, ""
     except Exception as e:
         logging.error(f"CLS 推理异常: {e}", exc_info=True)
-        return False, "cls_exception"
+        return None, "cls_exception"
+
+
+def decide_cls(score, note, threshold):
+    if score is None:
+        return False, note
+    ok = score >= threshold
+    return ok, f"cls_{'ok' if ok else 'ng'}(p={score:.4f},th={threshold})"
+
+
+def check_cls(img_bgr, threshold, cls_session):
+    return decide_cls(*cls_score(img_bgr, cls_session), threshold)
 
 
 class Stage:

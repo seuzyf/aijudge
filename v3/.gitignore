@@ -22,3 +22,7 @@ __pycache__/
 ~$*.xlsx
 
 /interface.ini
+
+/samples/
+/workbench.json
+/workbench.lock

@@ -1,3 +1,4 @@
+PyYAML>=6
 # 主程序、打包、奔创 SMT / SMTv2 的 ONNX 复判
 PyInstaller>=5.13
 PyQt5>=5.15,<6

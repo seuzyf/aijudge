@@ -9,6 +9,7 @@ from PyQt5.QtGui import QColor, QPainter, QPen, QPolygonF
 from station_graphics import Gauge, Preview, StationState, symbol
 from window_bar import TitleBar
 
+RULE_BOOKS = {'奔创SMTv2': 'benchuangV2.xlsx', '奔创SMT': 'benchuangV4.xlsx'}
 INK = '#16293a'
 PAPER = '#f3f1ed'
 # 运行状态和判定结果共用色义，设备原始图片不套用主题色。
@@ -377,6 +378,8 @@ class Ui_mainWindow:
         self.deviceLabel = label('', 'version')
         bar.addWidget(self.deviceLabel, 0, Qt.AlignVCenter)
         bar.addStretch()
+        self.sampleShortcut = button('AI 工作台', 'nav')
+        bar.addWidget(self.sampleShortcut)
         self.queryShortcut = button('复判记录', 'nav', 'records')
         bar.addWidget(self.queryShortcut)
         settings = button('系统设置', 'nav', 'settings')
@@ -413,12 +416,22 @@ class Ui_mainWindow:
         intro.addStretch()
         options = W.QHBoxLayout()
         options.setSpacing(10)
+        self.thresholdLabel = label('OK 范围', 'key')
         self.thresholdValue = label('—', 'value')
+        self.ruleLink = button('', icon_name='open')
+        self.ruleLink.setStyleSheet('''
+            QPushButton { background: transparent; color: #1555a3; border: none;
+                          padding: 0; min-height: 22px; font-weight: 600; }
+            QPushButton:hover, QPushButton:focus { color: #007a83; text-decoration: underline; }
+        ''')
+        self.ruleLink.hide()
         self.collectValue = label('—', 'value')
-        for name, field in [('OK 范围', self.thresholdValue), ('图片收集', self.collectValue)]:
-            options.addWidget(label(name, 'key'))
-            options.addWidget(field)
-            options.addSpacing(14)
+        options.addWidget(self.thresholdLabel)
+        options.addWidget(self.thresholdValue)
+        options.addWidget(self.ruleLink)
+        options.addSpacing(14)
+        options.addWidget(label('图片收集', 'key'))
+        options.addWidget(self.collectValue)
         options.addStretch()
         intro.addLayout(options)
         intro.addStretch()
@@ -491,8 +504,18 @@ class Ui_mainWindow:
     def show_configuration(self):
         self.imagePathLabel.set_path(self.imagePath)
         self.resultPathLabel.set_path(self.resPath)
-        self.thresholdValue.setText(str(self.okRange))
-        self.collectValue.setText('开启' if str(self.collect) == '1' else '关闭')
+        self.show_review_options(self.device)
+
+    def show_review_options(self, device):
+        book = RULE_BOOKS.get(device)
+        self.thresholdLabel.setText('复判规则' if book else 'OK 范围')
+        self.thresholdValue.setVisible(not book)
+        self.thresholdValue.setText('' if book else str(self.okRange))
+        self.ruleLink.setVisible(bool(book))
+        self.ruleLink.setText(book or '')
+        self.ruleLink.setToolTip('打开本地规则表，保存后下一板生效' if book else '')
+        self.sampleShortcut.setVisible(bool(book))
+        self.collectValue.setText({'1': '全量' if book else '开启', '2': '智能筛选'}.get(str(self.collect), '关闭'))
 
     def set_motion(self, enabled):
         self.runLabel.set_motion(enabled)

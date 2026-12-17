@@ -32,7 +32,7 @@ class WorkstationTest(unittest.TestCase):
         for name in ('输入', '输出'):
             Path(name).mkdir()
         Path('config.txt').write_text(
-            'Device=奔创SMTv2\nImagePath=输入\nResultPath=输出\nokRange=0.835\n'
+            'Device=神州\nImagePath=输入\nResultPath=输出\nokRange=0.835\n'
             'collect=0\nAutoStart=0\nmax=17\nshopfloor=W:\\AOI_XML\n', encoding='gbk')
         for target, value in [('main.is_auto_start_enabled', False),
                               ('main.configure', ScreenLog()),
@@ -58,6 +58,52 @@ class WorkstationTest(unittest.TestCase):
         while not predicate() and time.monotonic() < end:
             QTest.qWait(10)
         self.assertTrue(predicate())
+
+    @patch.object(main.QtGui.QDesktopServices, 'openUrl', return_value=True)
+    def test_open_selected_rule_book(self, open_url):
+        dialog = main.SettingsDialog(self.win)
+        dialog.ok_range_combo.setEditText('invalid')
+        for device, book in [('奔创SMTv2', 'benchuangV2.xlsx'), ('奔创SMT', 'benchuangV4.xlsx')]:
+            dialog.device_combo.setCurrentText(device)
+            self.assertTrue(dialog.ok_range_combo.isHidden())
+            self.assertTrue(dialog.save_button.isEnabled())
+            self.assertFalse(dialog.rule_button.isHidden())
+            self.assertEqual(dialog.range_label.text(), '复判规则')
+            self.assertIn(book, dialog.rule_button.text())
+            dialog.rule_button.click()
+            open_url.assert_called_once_with(QtCore.QUrl.fromLocalFile(str(main.APP_DIR / book)))
+            open_url.reset_mock()
+            self.win.device = device
+            self.win.show_device()
+            self.assertEqual(self.win.thresholdLabel.text(), '复判规则')
+            self.assertTrue(self.win.thresholdValue.isHidden())
+            self.assertEqual(self.win.ruleLink.text(), book)
+            self.win.ruleLink.click()
+            open_url.assert_called_once_with(QtCore.QUrl.fromLocalFile(str(main.APP_DIR / book)))
+            open_url.reset_mock()
+        self.win.device = '神州'
+        self.win.show_device()
+        self.assertTrue(self.win.ruleLink.isHidden())
+        self.assertEqual(self.win.thresholdLabel.text(), 'OK 范围')
+        self.assertEqual(self.win.thresholdValue.text(), '0.835')
+        dialog.device_combo.setCurrentText('神州')
+        self.assertTrue(dialog.rule_button.isHidden())
+        self.assertEqual(dialog.range_label.text(), 'OK 范围')
+        self.assertFalse(dialog.ok_range_combo.isHidden())
+        self.assertFalse(dialog.save_button.isEnabled())
+
+    @patch.object(main.QMessageBox, 'warning')
+    @patch.object(main.QtGui.QDesktopServices, 'openUrl', return_value=False)
+    def test_rule_book_open_errors(self, open_url, warning):
+        dialog = main.SettingsDialog(self.win)
+        dialog.device_combo.setCurrentText('奔创SMT')
+        with patch.object(main, 'APP_DIR', Path.cwd()):
+            dialog.rule_button.click()
+            open_url.assert_not_called()
+            self.assertIn('benchuangV4.xlsx', warning.call_args.args[2])
+        dialog.rule_button.click()
+        open_url.assert_called_once()
+        self.assertEqual(warning.call_args.args[1], '无法打开规则表')
 
     def test_settings_range_and_saved_config(self):
         dialog = main.SettingsDialog(self.win)

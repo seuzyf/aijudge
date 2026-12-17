@@ -1,4 +1,5 @@
 from review_preview import publish
+from sample_store import collect_sample, want_extra
 from history_store import write_to_history
 import csv
 from functools import lru_cache
@@ -19,7 +20,7 @@ import numpy as np
 import onnxruntime as ort
 
 from benchuang_review import (
-    FOREIGN_MODEL_NAME, OBB_MODEL_NAME, ReviewModels, Stage, check_cls,
+    FOREIGN_MODEL_NAME, OBB_MODEL_NAME, ReviewModels, Stage, cls_score, decide_cls,
     log_heartbeat, match_rules,
 )
 
@@ -179,7 +180,7 @@ def _map_cad_to_image_angle(deg):
 
 
 def _letterbox_predict_obb(img_bgr, conf_thres):
-    """OBB 推理；conf_thres 由外部传入（config okRange）"""
+    """OBB 推理；conf_thres 取规则表中该模型的最低阈值"""
     if yolo_obb_session is None:
         return None, "obb_model_not_loaded"
     if img_bgr is None:
@@ -305,13 +306,11 @@ def _fuse_obb_angle(xywhr, cls_id):
     return final_angle % 360.0, int(dir_deg) % 360
 
 
-def _check_obb_angle(
-    img_bgr, expected_img_angle, conf_thres, tol_deg=DEFAULT_ANGLE_TOL
-):
-    """OBB 融合角与期望角差 <= tol_deg 且 conf >= 阈值"""
-    det, info = _letterbox_predict_obb(img_bgr, conf_thres)
+def _decide_obb(det, info, expected_img_angle, threshold, tol_deg=DEFAULT_ANGLE_TOL):
     if det is None:
         return False, f"no_det({info})"
+    if det["conf"] < threshold:
+        return False, f"low_conf({info})"
     fused, dir_branch = _fuse_obb_angle(det["xywhr"], det["cls_id"])
     if fused is None:
         return False, f"no_dir_branch({info})"
@@ -327,11 +326,12 @@ def _check_obb_angle(
     )
 
 
-def _check_foreign(image, threshold):
+def _foreign_score(image, threshold):
     model = _foreign_model()
     if model is None:
-        return False, "foreign_model_not_loaded"
+        return None, "foreign_model_not_loaded"
     cy, cx = image.shape[0] / 2.0, image.shape[1] / 2.0
+    strongest, label = -1., None
     for result in model.predict(image, conf=threshold, verbose=False):
         if result.boxes is None:
             continue
@@ -339,8 +339,10 @@ def _check_foreign(image, threshold):
             x1, y1, x2, y2 = map(int, box.xyxy[0])
             class_id = int(box.cls[0].item())
             if class_id != 2 and x1 <= cx <= x2 and y1 <= cy <= y2:
-                return False, f"foreign_ng(cls={class_id})"
-    return True, "foreign_ok"
+                confidence = float(box.conf[0].item())
+                if confidence > strongest:
+                    strongest, label = confidence, class_id
+    return strongest, f"foreign_ng(cls={label})"
 
 
 def read_threshold_from_config(config_path="config.txt"):
@@ -385,7 +387,7 @@ def read_threshold_from_config(config_path="config.txt"):
             key = key.strip()
             val = val.strip()
             if key == "okRange":
-                okrange_value = float(val)
+                # 保留旧配置字段，复判只使用表格阈值。
                 okrange_found = True
             elif key == "collect":
                 collect_value = int(val)
@@ -563,15 +565,18 @@ def _valid_id(array, part):
     return array and part and not any(c in array + part for c in "/\\:@")
 
 
-def _read_image(folder, stem):
+def _read_image(folder, stem, original=None):
     for attempt in range(4):
         for suffix in IMAGE_SUFFIXES:
             path = folder / (stem + suffix)
             try:
-                image = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
+                raw = path.read_bytes()
+                image = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
             except (OSError, cv2.error):
                 continue
             if image is not None:
+                if original is not None:
+                    original.append(raw)
                 return path, image
         if attempt < 3:
             time.sleep(0.5)
@@ -587,11 +592,17 @@ class _BoardReview:
         self.xml_root = xml_root
         self.history = history
         self.stage = stage
-        self.threshold, self.collect, _, self.limit = settings
+        _, self.collect, _, self.limit = settings
         self.rules, self.sessions = models.refresh()
+        # 缓存检测结果而非最终判定。以规则中最低置信度提取候选，再按窗口筛选。
+        self.minimum = {}
+        for _, _, _, name, threshold in self.rules or ():
+            if name:
+                self.minimum[name] = min(self.minimum.get(name, 1.), threshold)
         self.xml_checked = False
         self.xml_folder = None
         self.results = {}
+        self.sample_hashes = {}
         self.routes = {}
         self.reused = 0
         self.passed = 0
@@ -603,17 +614,31 @@ class _BoardReview:
                 self.xml_folder = _xml_folder(self.xml_root, self.folder.name)
                 self.xml_checked = True
             if self.xml_folder is None:
-                return False, "no_xml_subfolder"
+                return None, "no_xml_subfolder", None
             angle = get_angle_from_xml(self.xml_folder / (path.stem + ".xml"))
             expected = _map_cad_to_image_angle(angle)
             if expected is None:
-                return False, "no_expected_angle"
+                return None, "no_expected_angle", None
             self.stage.set(f"OBB复判 {path.stem}")
-            return _check_obb_angle(image, expected, conf_thres=self.threshold)
+            det, info = _letterbox_predict_obb(image, self.minimum[model])
+            return det, info, expected
         self.stage.set(f"模型复判 {path.stem} {model}")
         if model == FOREIGN_MODEL_NAME:
-            return _check_foreign(image, self.threshold)
-        return check_cls(image, self.threshold, self.sessions.get(model))
+            return _foreign_score(image, self.minimum[model])
+        return cls_score(image, self.sessions.get(model))
+
+    @staticmethod
+    def _decide(model, prediction, threshold):
+        if prediction is None:
+            return False, "exception"
+        if model == OBB_MODEL_NAME:
+            return _decide_obb(*prediction, threshold)
+        if model == FOREIGN_MODEL_NAME:
+            confidence, note = prediction
+            if confidence is None or confidence > threshold:
+                return False, note
+            return True, "foreign_ok"
+        return decide_cls(*prediction, threshold)
 
     def review(self, rows):
         # 保留 CSV 原顺序和字段文本。先逐行判定是否允许，再复用同一器件的模型结果。
@@ -631,11 +656,22 @@ class _BoardReview:
             defect = row["NG_NAME"].strip().casefold()
             if (ref, code) not in self.routes:
                 self.routes[ref, code] = match_rules(self.rules, ref, code)
-            model = self.routes[ref, code].get(defect)
+            model, threshold = self.routes[ref, code].get(defect, (None, None))
             array, part = row["ARRAY"].strip(), row["PARTID"].strip()
             stem = f"{array}@{part}"
             window = row.get("WINDID", "")
             if not model:
+                if self.collect and want_extra() and _valid_id(array, part):
+                    try:
+                        raw = []
+                        file, _ = _read_image(self.folder / 'NGPartImage', stem, raw)
+                        if raw:
+                            collect_sample(raw=raw[0], ext=file.suffix.lower(), kind='未匹配', model='未匹配',
+                                           score=None, threshold=None, device='V4', job=row.get('JOBNAME',''),
+                                           board=row.get('BOARD_BARCODE',''),folder=self.folder.name,part=stem,
+                                           ref=ref,code=code,package='',defect=defect,window=window)
+                    except Exception:
+                        logging.exception('[样本] 未匹配器件无法收集')
                 logging.debug("[SMT] 跳过 %s 位号=%s 料号=%s 窗口=%s NG_NAME=%s，保留 AING",
                              stem, ref, code, window, defect)
                 continue
@@ -645,25 +681,32 @@ class _BoardReview:
 
             key = (array, part, os.path.normcase(model))
             cached = key in self.results
+            original = [] if self.collect else None
             if cached:
                 self.reused += 1
             else:
                 self.stage.set(f"读取图片 {self.folder.name}/{stem}")
-                path, image = _read_image(self.folder / "NGPartImage", stem)
+                path, image = _read_image(self.folder / "NGPartImage", stem, original)
                 if image is None:
                     continue
                 try:
-                    ok, note = self._predict(model, path, image)
+                    prediction = self._predict(model, path, image)
                 except Exception:
                     logging.exception("[SMT] %s %s 推理失败，保留 AING", stem, model)
-                    ok, note = False, "exception"
-                self.results[key] = path, ok, note
-            path, ok, note = self.results[key]
+                    prediction = None
+                self.results[key] = path, prediction, None
+            path, prediction, previous_ok = self.results[key]
+            try:
+                ok, note = self._decide(model, prediction, threshold)
+            except Exception:
+                logging.exception("[SMT] %s %s 判定失败，保留 AING", stem, model)
+                ok, note = False, "decision_error"
+            self.results[key] = path, prediction, ok
             row["FLAG"] = "AIOK" if ok else "AING"
             self.stage.set(f"记录结果 {stem}")
             result = "OK" if ok else "NG"
             self.passed += int(ok)
-            details = f"{model} {note} win={window} cached={int(cached)}"
+            details = f"{model} threshold={threshold} {note} win={window} cached={int(cached)}"
             logging.debug("[SMT] 器件=%s 窗口=%s NG_NAME=%s 模型=%s 复用=%s 结果=%s %s",
                          stem, window, defect, model, cached, row["FLAG"], note)
             task = next((row[k].strip() for k in ("TASK_ORDER", "TASKORDER", "LOT_NO", "LOTNO", "LOT", "任务令")
@@ -671,10 +714,22 @@ class _BoardReview:
             barcode = row.get("ARRAY_BARCODE", "").strip() or row.get("BOARD_BARCODE", "").strip()
             write_to_history(task, row.get("JOBNAME", ""), barcode,
                              path.stem, defect, result, details)
-            if not cached:
-                publish(path, row["FLAG"], image)
-            if self.collect == 1:
+            if previous_ok != ok:
+                publish(path, row["FLAG"], None if cached else image)
+            if self.collect in (1, 2):
                 copy_image_with_suffix(path, self.history / result, defect, ref)
+            if self.collect and (original or self.sample_hashes.get(key)):
+                kind = {OBB_MODEL_NAME:'OBB', FOREIGN_MODEL_NAME:'异物'}.get(model,'CLS')
+                score = prediction[0] if prediction is not None and kind == 'CLS' else None
+                if prediction is None or (kind=='CLS' and score is None):
+                    kind = '失败'
+                self.sample_hashes[key] = collect_sample(
+                    model=model, score=score, threshold=threshold, device='V4',
+                    kind=kind, smart=self.collect == 2, note=note, result=result, lot=task,
+                    job=row.get("JOBNAME", ""), board=barcode, folder=self.folder.name, part=stem,
+                    ref=ref, code=code, package='', defect=defect, window=window,
+                    digest=self.sample_hashes.get(key), image=None if cached else image,
+                    raw=original[0] if original else None, ext=path.suffix.lower())
 
 
 def _board_files(folder):
@@ -780,7 +835,7 @@ def process_all_files(check, directory, xmlPath):
                         break
                     if folder in retry_after and retry_after[folder][0] == modified:
                         continue
-                    # 每块板开始前读取一次本机配置，同一块板的所有 CSV 使用同一阈值。
+                    # 每块板开始前读取一次本机配置，同一块板的所有 CSV 使用同一规则快照。
                     settings = read_threshold_from_config()
                     if time.time() - modified < settings[2]:
                         continue

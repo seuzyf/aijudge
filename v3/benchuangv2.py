@@ -24,9 +24,10 @@ from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 
+from sample_store import collect_sample, want_extra
 from benchuang_review import (
     OBB_MODEL_NAME, ReviewModels, Stage as _Stage, check_cls as _check_cls,
-    log_heartbeat, match_rules as _match_rules,
+    cls_score, decide_cls, log_heartbeat, match_rules as _match_rules,
 )
 
 os.environ['PADDLE_USE_MKLDNN'] = '0'
@@ -302,7 +303,7 @@ def read_threshold_from_config(config_path='config.txt', directory='.'):
             key = parts[0].strip()
             val = parts[1].strip()
             if key == "okRange":
-                okrange_value = float(val); parsed_keys.add(key)
+                continue  # V2 阈值由工作簿提供，保留原配置元组的位置。
             elif key == "collect":
                 collect_value = int(val); parsed_keys.add(key)
             elif key == "lag":
@@ -333,7 +334,7 @@ def read_threshold_from_config(config_path='config.txt', directory='.'):
 
         _cached_config = (okrange_value, collect_value, lag_value, debug_value, shopfloor_value, max_ng_value)
         _last_config_mtime = current_mtime
-        logging.info(f"配置已更新: okRange={okrange_value}, collect={collect_value}, lag={lag_value}, "
+        logging.info(f"配置已更新: 阈值来自 benchuangV2.xlsx, collect={collect_value}, lag={lag_value}, "
                      f"debug={debug_value}, shopfloor={shopfloor_value}, max={max_ng_value}")
         return _cached_config
     except Exception as e:
@@ -973,7 +974,7 @@ def _extract_xml_angle(part_node):
 
 
 def _letterbox_predict_obb(img_bgr, conf_thres):
-    """OBB 推理；conf_thres 由外部传入（config okRange）"""
+    """OBB 推理；conf_thres 由外部传入（规则表 Threshold）"""
     if yolo_obb_session is None:
         return None, "obb_model_not_loaded"
     if img_bgr is None:
@@ -1098,7 +1099,7 @@ def _check_obb_angle(img_bgr, expected_img_angle, conf_thres, tol_deg):
     return False, f"angle_ng(det={fused:.1f},exp={expected_img_angle},diff={diff:.1f},tol={tol_deg:.0f},branch={dir_branch},{info})"
 
 
-def _load_part_image(folder_path, parent_id, part_id, ref_id):
+def _load_part_image(folder_path, parent_id, part_id, ref_id, original=None):
     # ---- 定位裁剪图 ----
     candidate_images = []
     try:
@@ -1150,7 +1151,10 @@ def _load_part_image(folder_path, parent_id, part_id, ref_id):
         return None, None, None
 
     try:
-        img_for_dim = cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+        raw = np.fromfile(image_path, dtype=np.uint8)
+        img_for_dim = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+        if original is not None:
+            original.append(raw)
     except Exception:
         img_for_dim = None
     if img_for_dim is None:
@@ -1336,6 +1340,17 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
         package_name = fields.get('packagename', '')
         models = _match_rules(rules, ref_id, part_code_from_xml, package_name)
         if not models:
+            if collect and want_extra():
+                try:
+                    raw = []
+                    _, name, _ = _load_part_image(folder_path, parent_id, part_id, ref_id, raw)
+                    if raw:
+                        collect_sample(raw=raw[0], ext=Path(name).suffix.lower(), kind='未匹配', model='未匹配',
+                                       score=None, threshold=None, device='V2', job=program_name, lot=task_order,
+                                       board=board_code, folder=os.path.basename(folder_path), part=f'{parent_id}@{part_id}',
+                                       ref=ref_id, code=part_code_from_xml, package=package_name, defect='',window='')
+                except Exception:
+                    logging.exception('[样本] 跳过无法归档的未匹配器件')
             logging.debug("[复判规则] 跳过器件=%s@%s 位号=%s 料号=%s 封装=%s",
                          parent_id, part_id, ref_id, part_code_from_xml, package_name)
             continue
@@ -1345,6 +1360,8 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
         part_checked = False
         part_algo_log = "Unknown"
         part_detection_details = []
+        original = [] if collect else None
+        sample_hash = None
 
         window_nodes = node.findall('.//WindowData') or node.findall('.//WINDOWDATA') or node.findall('.//windowdata')
         part_ok_windows = resultdata_ok_windows.get(part_id, set())
@@ -1383,29 +1400,30 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
                 for algo_node in algo_nodes:
                     raw_type = get_text_ignore_case(algo_node, ['Type', 'TYPE', 'type'])
                     algo_type = re.sub(r'^type\s*', '', raw_type.strip().lower())
-                    model = models.get(algo_type)
+                    model, threshold = models.get(algo_type, (None, None))
                     session = yolo_obb_session if model == OBB_MODEL_NAME else sessions.get(model)
                     if session is None or (algo_type == '0' and not is_mount):
                         logging.debug("[复判规则] 跳过器件=%s@%s 位号=%s 封装=%s 窗口=%s Type=%s Mount=%s",
                                      parent_id, part_id, ref_id, package_name, win_id, raw_type, is_mount)
                         routes.clear()
                         break
-                    routes[algo_type] = model
+                    routes[algo_type] = model, threshold
 
                 if not routes:
                     part_is_fully_ok = False
                     continue
                 if img_for_dim is None:
-                    image_path, image_name, img_for_dim = _load_part_image(folder_path, parent_id, part_id, ref_id)
+                    image_path, image_name, img_for_dim = _load_part_image(folder_path, parent_id, part_id, ref_id, original)
                     if img_for_dim is None:
                         part_is_fully_ok = False
                         break
                 total_win_checked += 1
                 part_window_count += 1
                 part_checked = True
-                for algo_type, model in routes.items():
+                for algo_type, (model, threshold) in routes.items():
                     method = 'OBBAngle' if model == OBB_MODEL_NAME else 'CLS'
                     part_algo_log = f"Type{algo_type}{method}"
+                    score = None
                     if method == 'OBBAngle':
                         expected = _resolve_expected_angle(xml_angle, part_id, win_id, resultdata_window_params)
                         if expected is None:
@@ -1414,16 +1432,28 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
                         else:
                             tol = _resolve_angle_tolerance(part_id, win_id, resultdata_window_params)
                             is_ok, note = _check_obb_angle(img_for_dim, expected,
-                                                           conf_thres=float(okrange),
+                                                           conf_thres=threshold,
                                                            tol_deg=tol)
                             if 'obb_bad_shape' in note:
                                 logging.warning("[OBB] 器件=%s@%s 窗口=%s 原版输出格式不匹配，%s",
                                                 parent_id, part_id, win_id, note)
+                    elif collect:
+                        score, note = cls_score(img_for_dim, sessions[model])
+                        is_ok, note = decide_cls(score, note, threshold)
                     else:
-                        is_ok, note = _check_cls(img_for_dim, threshold=float(okrange), cls_session=sessions[model])
+                        is_ok, note = _check_cls(img_for_dim, threshold=threshold, cls_session=sessions[model])
 
+                    if original:
+                        kind = 'OBB' if method == 'OBBAngle' else ('CLS' if score is not None else '失败')
+                        sample_hash = collect_sample(
+                            model=model, score=score, threshold=threshold, device='V2', job=program_name,
+                            board=board_code, folder=os.path.basename(folder_path), part=f'{parent_id}@{part_id}',
+                            ref=ref_id, code=part_code_from_xml, package=package_name, defect=f'Type{algo_type}',
+                            window=win_id, digest=sample_hash, raw=original[0], lot=task_order,
+                            kind=kind, smart=collect == 2, result='OK' if is_ok else 'NG', note=note,
+                            ext=os.path.splitext(image_name)[1].lower())
                     part_detection_details.append(
-                        f"{model}:T{algo_type}{method}[win{win_id}]:{note};res={'OK' if is_ok else 'NG'}")
+                        f"{model} threshold={threshold}:T{algo_type}{method}[win{win_id}]:{note};res={'OK' if is_ok else 'NG'}")
                     if is_ok:
                         window_ai_ok = True
                         break
@@ -1465,7 +1495,7 @@ def process_single_xml(xml_path, folder_path, okrange, collect, okPath, ngPath, 
             detection_info_str = " | ".join(part_detection_details) if part_detection_details else ""
             detection_info_str += f" | windows={part_window_count} passed={part_ai_rescued_count}"
             actual_filename = None
-            if collect == 1:
+            if collect in (1, 2):
                 dest_collect_folder = okPath if part_final_check == "AIOK" else ngPath
                 actual_filename = copy_image_with_suffix(
                     image_path, dest_collect_folder, part_algo_log, part_final_res,

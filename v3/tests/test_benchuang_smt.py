@@ -30,7 +30,7 @@ class SMTReviewTest(unittest.TestCase):
         book.active.title = "规则"
         book.active.append(SMT_COLUMNS)
         for row in rows:
-            book.active.append(row)
+            book.active.append((*row, .8) if len(row) == 4 else row)
         book.save(self.rules)
         book.close()
 
@@ -45,7 +45,7 @@ class SMTReviewTest(unittest.TestCase):
         with patch.object(ReviewModels, "_load", side_effect=lambda path: path.name), \
                 patch.object(self.smt, "_read_image", return_value=(Path("1@374.jpg"), object())), \
                 patch.object(self.smt, "publish"), \
-                patch.object(self.smt, "check_cls", side_effect=lambda img, threshold, model: (model == self.rc, "test")) as infer:
+                patch.object(self.smt, "cls_score", side_effect=lambda img, model: (.88 if model == self.rc else .2, "test")) as infer:
             self.smt._process_folder(folder, Path("xml"), self.models, (.8, 0, 0, 0),
                                      Path("history"), Path("AI"), Stage("测试"))
         with Path("AI/sample.csv").open(encoding="utf-8-sig", newline="") as f:
@@ -53,6 +53,21 @@ class SMTReviewTest(unittest.TestCase):
         self.assertEqual([r["WINDID"] for r in rows], ["2", "3"])
         self.assertTrue(all(r["PARTCODE"] == "08730004-002" and not r["ALGO_TYPE"] for r in rows))
         return [r["FLAG"] for r in rows], infer.call_count
+
+    def test_shared_score_separate_thresholds(self):
+        self.configure(("*", None, "L_LIFT", self.rc, .85),
+                       ("*", None, "S_NO_SOLDER", self.rc, .95))
+        self.assertEqual(self.process(), (["AIOK", "AING"], 1))
+        self.configure(("*", None, "L_LIFT", self.rc, .99),
+                       ("*", None, "S_NO_SOLDER", self.rc, .88))
+        self.assertEqual(self.process("next"), (["AING", "AIOK"], 1))
+
+    def test_missing_threshold_blocks_only_matching_defect(self):
+        self.configure(("*", None, "L_LIFT", self.rc, None),
+                       ("*", None, r"L_LIFT\S_NO_SOLDER", self.rc, .8))
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertEqual(self.process(), (["AING", "AIOK"], 1))
+        self.assertIn("第 2 行 Threshold", str(logs.output))
 
     def test_settings_are_refreshed_between_boards(self):
         smt = self.smt
@@ -75,7 +90,7 @@ class SMTReviewTest(unittest.TestCase):
                 patch.object(smt, "POLL_SECONDS", 0):
             with self.assertRaises(Done):
                 smt.process_all_files(1, "input", "xml")
-        self.assertEqual(seen, [(board1, (.8, 0, 0., 0)), (board2, (.99, 1, 0., 0))])
+        self.assertEqual(seen, [(board1, (.5, 0, 0., 0)), (board2, (.5, 1, 0., 0))])
 
     def test_share_only_within_the_same_board_array_part_and_model(self):
         self.configure((r"^C\d+_", "^0873", r"l_lift\s_no_solder", self.rc))
@@ -97,7 +112,7 @@ class SMTReviewTest(unittest.TestCase):
         with patch.object(ReviewModels, '_load', return_value=self.rc):
             rules, _ = self.models.refresh()
         for fields in (("", ""), ("U5", "0001"), ("D1", "ABC")):
-            self.assertEqual(match_rules(rules, *fields), {"l_lift": self.rc, "s_no_solder": self.rc})
+            self.assertEqual(match_rules(rules, *fields), {"l_lift": (self.rc, .8), "s_no_solder": (self.rc, .8)})
         self.configure(allow, (None, "^0873", "S_NO_SOLDER", None))
         self.assertEqual(self.process("one_blocked"), (["AIOK", "AING"], 1))
         self.configure(("C19", "*", None, self.ic), allow)

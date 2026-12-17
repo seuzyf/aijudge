@@ -20,7 +20,7 @@ from PyQt5.QtWidgets import (
 
 from history_stats import History
 from history_view import DataQueryDialog, Load
-from mainForm import Ui_mainWindow, STYLE, button, label, panel, DropDown
+from mainForm import RULE_BOOKS, Ui_mainWindow, STYLE, button, label, panel, DropDown
 from review_log import BACKUPS, ReviewProcess, configure
 from review_preview import PREVIEW_PERIOD_MS
 from station_graphics import symbol
@@ -36,6 +36,7 @@ except ImportError:
 # ============== 开机自启相关工具函数 ==============
 APP_NAME = "AOI_Judge_System_V3"
 SCRIPT_PATH = Path(__file__).resolve()
+APP_DIR = Path(sys.executable if getattr(sys, 'frozen', False) else SCRIPT_PATH).resolve().parent
 
 
 def _get_startup_command():
@@ -108,6 +109,17 @@ def is_auto_start_enabled():
 
 
 
+def open_rule_book(parent, device):
+    book = RULE_BOOKS.get(device)
+    if not book:
+        return
+    path = APP_DIR / book
+    if not path.is_file():
+        QMessageBox.warning(parent, '未找到规则表', f'请将 {book} 放到程序目录。\n{path}')
+    elif not QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path))):
+        QMessageBox.warning(parent, '无法打开规则表', f'请检查 Excel 或 WPS 的文件关联。\n{path}')
+
+
 class SettingsDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
@@ -160,16 +172,24 @@ class SettingsDialog(QDialog):
         self.ok_range_combo.setCurrentText(value)
         threshold = QHBoxLayout()
         threshold.addWidget(self.ok_range_combo, 1)
+        self.rule_button = button('打开规则表', icon_name='open')
+        self.rule_button.setAutoDefault(False)
+        self.rule_button.clicked.connect(lambda: open_rule_book(self, self.device_combo.currentText()))
+        threshold.addWidget(self.rule_button, 1)
         self.range_hint = label('')
         threshold.addWidget(self.range_hint)
-        form.addRow('OK 范围', threshold)
+        self.range_label = QtWidgets.QLabel()
+        form.addRow(self.range_label, threshold)
         self.collect_combo = DropDown()
+        self.collect_combo.addItems(['关闭', '开启'])
+        self.device_combo.currentTextChanged.connect(self.update_collection)
+        self.update_collection(self.device_combo.currentText())
+        self.collect_combo.setCurrentIndex(min(int(parent.collect), self.collect_combo.count() - 1))
+        form.addRow('图片收集', self.collect_combo)
         self.auto_start_combo = DropDown()
-        for combo, title, value in [(self.collect_combo, '图片收集', parent.collect),
-                                    (self.auto_start_combo, '开机自启', parent.autoStart)]:
-            combo.addItems(['关闭', '开启'])
-            combo.setCurrentIndex(int(value))
-            form.addRow(title, combo)
+        self.auto_start_combo.addItems(['关闭', '开启'])
+        self.auto_start_combo.setCurrentIndex(int(parent.autoStart))
+        form.addRow('开机自启', self.auto_start_combo)
         actions = QHBoxLayout()
         actions.addWidget(label('设备和路径修改将在下次启动复判时生效。'), 1)
         for title, role, slot in [('取消', '', self.reject), ('保存设置', 'primary', self.accept)]:
@@ -182,9 +202,32 @@ class SettingsDialog(QDialog):
             actions.addWidget(control)
         layout.addLayout(actions)
         self.ok_range_combo.editTextChanged.connect(self.validate_range)
+        self.device_combo.currentTextChanged.connect(self.validate_range)
         self.validate_range()
 
+    def update_collection(self, device):
+        smart = device in RULE_BOOKS
+        self.collect_combo.setItemText(1, '全量收集' if smart else '开启')
+        if smart and self.collect_combo.count() == 2:
+            self.collect_combo.addItem('全量收集 + 智能筛选')
+        elif not smart and self.collect_combo.count() > 2:
+            self.collect_combo.removeItem(2)
+        self.collect_combo.setToolTip(
+            '保留原有归档，另将原图和判定记录加入本机样本库。点击「AI 工作台」查看。'
+            if smart else '')
+
     def validate_range(self):
+        book = RULE_BOOKS.get(self.device_combo.currentText())
+        self.range_label.setText('复判规则' if book else 'OK 范围')
+        self.rule_button.setVisible(bool(book))
+        self.ok_range_combo.setVisible(not book)
+        if book:
+            self.rule_button.setText(f'打开规则表  {book}')
+            self.rule_button.setToolTip(str(APP_DIR / book))
+            self.range_hint.setText('表格保存后下一板生效')
+            self.range_hint.setStyleSheet('')
+            self.save_button.setEnabled(True)
+            return True
         text = self.ok_range_combo.currentText().strip()
         try:
             value = Decimal(text)
@@ -214,6 +257,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
     def __init__(self):
         super().__init__()
         self.setupUi(self)
+        self.ruleLink.clicked.connect(lambda: open_rule_book(self, self.deviceTitle.text()))
         self.error_dialog_is_visible = False
         self.last_error_message = None
         self.imagePath, self.resPath = '', ''
@@ -259,6 +303,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
         self.actionDataQuery = QAction("复判记录查询", self)
         self.actionDataQuery.triggered.connect(self.open_data_query_dialog)
         self.queryShortcut.clicked.connect(self.actionDataQuery.trigger)
+        self.sampleShortcut.clicked.connect(self.open_samples)
         self.actionClearLogs = QAction("清理系统日志", self)
         self.actionClearLogs.triggered.connect(self.clear_log_files)
         self.menuSystem.addAction(self.actionClearLogs)
@@ -655,7 +700,8 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
         if dialog.exec_() == QDialog.Accepted:
             previous = self.imagePath, self.resPath, self.okRange, self.collect, self.device
             self.imagePath, self.resPath = [edit.text().strip() for edit in dialog.paths]
-            self.okRange = float(dialog.ok_range_combo.currentText().strip())
+            if dialog.device_combo.currentText() not in RULE_BOOKS:
+                self.okRange = float(dialog.ok_range_combo.currentText().strip())
             self.collect = dialog.collect_combo.currentIndex()
             self.device = dialog.device_combo.currentText()
             auto = dialog.auto_start_combo.currentIndex()
@@ -669,8 +715,7 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
             self.actionMotion.setChecked(dialog.motion_toggle.isChecked())
             if self.worker:
                 # 正在使用的设备与路径仍然显示旧值，直到下一次启动。
-                self.thresholdValue.setText(str(self.okRange))
-                self.collectValue.setText('开启' if self.collect else '关闭')
+                self.show_review_options(self.deviceTitle.text())
             else:
                 self.show_device()
                 self.auto_start_timer.stop()
@@ -681,6 +726,12 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
                     self.runLabel.show_state('idle')
                     self.state.setText('设置已保存，等待启动')
         dialog.deleteLater()
+
+    def open_samples(self):
+        args = [] if getattr(sys, 'frozen', False) else [str(SCRIPT_PATH)]
+        started, _ = QtCore.QProcess.startDetached(sys.executable, args + ['--workbench'], str(APP_DIR))
+        if not started:
+            QMessageBox.warning(self, 'AI 工作台', '无法启动独立工作台进程')
 
     def open_data_query_dialog(self):
         dialog = DataQueryDialog(self)
@@ -804,12 +855,26 @@ class PyQtMainEntry(QMainWindow, Ui_mainWindow):
 if __name__ == "__main__":
     multiprocessing.freeze_support()
     # 从仓库根目录或快捷方式启动时也只读写当前版本目录。
-    root = sys.executable if getattr(sys, "frozen", False) else SCRIPT_PATH
-    os.chdir(Path(root).resolve().parent)
+    os.chdir(APP_DIR)
     app = QtWidgets.QApplication(sys.argv)
     if sys.platform == 'win32':
         app.setFont(QtGui.QFont("Microsoft YaHei UI", 10))
     app.setWindowIcon(QIcon("img/icon.png"))
+    if '--workbench' in sys.argv:
+        lock = QtCore.QLockFile(str(APP_DIR / 'workbench.lock'))
+        if not lock.tryLock(50):
+            QMessageBox.information(None, 'AI 工作台', '工作台已打开，或程序目录不可写。')
+            sys.exit(0)
+        try:
+            from sample_view import SampleDialog
+            dialog = SampleDialog()
+            dialog.showMaximized()
+            app.exec_()
+        except Exception as exc:
+            QMessageBox.critical(None, 'AI 工作台', str(exc))
+        finally:
+            lock.unlock()
+        sys.exit(0)
     app.setQuitOnLastWindowClosed(False)
     shared_mem = QtCore.QSharedMemory("Benchuang_AOI_Judge_System_Unique_Key")
     if shared_mem.attach():
